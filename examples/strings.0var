@@ -1,0 +1,36 @@
+/// Returns the characters of a string in reverse order.
+fn f$0(v$0 str) -> str {
+    /// Reversed text built so far
+    str v$1 = "";
+    /// Index of the next character to copy
+    int v$2 = len(v$0) - 1;
+    while (v$2 >= 0) {
+        v$1 += v$0[v$2];
+        v$2 -= 1;
+    }
+    ret v$1;
+}
+
+/// Shows length, indexing, reversal and comparison of strings.
+main {
+    /// Plain ASCII word
+    str v$0 = "hello";
+    /// Same word with an accented letter
+    str v$1 = "héllo";
+
+    // é takes two bytes in UTF-8, but len and indexing count characters
+    print("len(\"" + v$0 + "\") = " + str(len(v$0)));
+    print("len(\"" + v$1 + "\") = " + str(len(v$1)));
+    print("second character of " + v$1 + ": " + v$1[1]);
+    print("first and last of " + v$0 + ": " + v$0[0] + v$0[4]);
+
+    print("reversed: " + f$0(v$0));
+    print("reversed: " + f$0(v$1));
+
+    print("hello == \"hello\": " + str(v$0 == "hello"));
+    print("hello != héllo: " + str(v$0 != v$1));
+    print("apple < banana: " + str("apple" < "banana"));
+    // comparison is by bytes, so every uppercase letter sorts before lowercase
+    print("Zebra < apple: " + str("Zebra" < "apple"));
+    print("hello < héllo: " + str(v$0 < v$1));
+}

@@ -1,0 +1,35 @@
+/// Converts a temperature from Celsius to Fahrenheit.
+fn f$0(v$0 int) -> int {
+    describe(v$0, "Temperature in degrees Celsius");
+    ret v$0 * 9 / 5 + 32;
+}
+
+/// Approximates the area of a circle.
+fn f$1(v$0 int) -> int {
+    describe(v$0, "Radius in whole units");
+    /// Pi times 100, because the language only has integers
+    int c$0 = 314;
+    ret v$0 * v$0 * c$0 / 100;
+}
+
+/// Prints a Celsius to Fahrenheit table and one circle area.
+main {
+    // describe can add to a function's documentation from anywhere
+    describe(f$0, "Integer division rounds the result toward zero.");
+    describe(f$1, "Returns the area rounded toward zero.");
+
+    /// First row of the table
+    int c$0 = -10;
+    /// Last row of the table
+    int c$1 = 40;
+    /// Distance between rows
+    int c$2 = 10;
+
+    int v$0 = c$0;
+    describe(v$0, "Celsius value of the current row");
+    while (v$0 <= c$1) {
+        print(str(v$0) + " C = " + str(f$0(v$0)) + " F");
+        v$0 += c$2;
+    }
+    print("area of a circle with radius 10: " + str(f$1(10)));
+}

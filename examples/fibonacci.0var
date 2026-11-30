@@ -1,9 +1,10 @@
-fn f$0(v$1 int) -> int {
-    if (v$1 <= 1) {
-        ret v$1;
+/// Returns the n-th Fibonacci number, computed recursively
+fn f$0(v$0 int) -> int {
+    if (v$0 <= 1) {
+        ret v$0;
     }
 
-    ret f$0(v$1 - 1) + f$0(v$1 - 2);
+    ret f$0(v$0 - 1) + f$0(v$0 - 2);
 }
 
 main {

@@ -1,0 +1,45 @@
+/// Shows while loops with break, continue and compound assignment.
+main {
+    /// Sum of the odd numbers from 1 to 9
+    int v$0 = 0;
+    /// Loop counter
+    int v$1 = 0;
+    while (v$1 < 9) {
+        // increment first so continue cannot skip it
+        v$1 += 1;
+        if (v$1 % 2 == 0) {
+            continue;
+        }
+        v$0 += v$1;
+    }
+    print("sum of odd numbers up to 9: " + str(v$0));
+
+    /// Smallest power of two above 1000
+    int v$2 = 1;
+    while (true) {
+        v$2 *= 2;
+        if (v$2 > 1000) {
+            break;
+        }
+    }
+    print("first power of two above 1000: " + str(v$2));
+
+    /// Countdown in steps of three
+    int v$3 = 10;
+    while (v$3 > 0) {
+        print(v$3);
+        v$3 -= 3;
+    }
+
+    /// Number whose digits are summed
+    int v$4 = 9876;
+    /// Sum of the digits seen so far
+    int v$5 = 0;
+    while (v$4 > 0) {
+        int v$6 = v$4;
+        v$6 %= 10;
+        v$5 += v$6;
+        v$4 /= 10;
+    }
+    print("digit sum of 9876: " + str(v$5));
+}

@@ -1,139 +1,213 @@
-//! Token definitions for the zvar language
+//! Tokens produced by the lexer.
 
+use crate::span::Span;
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Token {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
     // Literals
-    Integer(i64),
-    String(String),
-    Boolean(bool), // true, false
+    Int(i64),
+    Str(String),
 
-    // Identifiers with prefixes
-    Variable(u32), // v$0, v$1, etc.
-    Constant(u32), // c$0, c$1, etc.
-    Function(u32), // f$0, f$1, etc.
+    // Entities
+    Var(u32),
+    Const(u32),
+    Func(u32),
 
     // Keywords
-    Fn,       // fn
-    Main,     // main
-    Ret,      // ret
-    Int,      // int
-    Str,      // str
-    Bool,     // bool
-    True,     // true
-    False,    // false
-    If,       // if
-    Else,     // else
-    Describe, // describe
-    Print,    // print
+    Fn,
+    Main,
+    Ret,
+    If,
+    Else,
+    While,
+    Break,
+    Continue,
+    True,
+    False,
+    TyInt,
+    TyStr,
+    TyBool,
+    Describe,
+    Print,
+    Read,
+    Len,
+    Push,
 
     // Operators
-    Plus,     // +
-    Minus,    // -
-    Multiply, // *
-    Divide,   // /
-    Assign,   // =
-
-    // Comparison operators
-    Equal,        // ==
-    NotEqual,     // !=
-    Less,         // <
-    Greater,      // >
-    LessEqual,    // <=
-    GreaterEqual, // >=
-
-    // Logical operators
-    And, // &&
-    Or,  // ||
-    Not, // !
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Assign,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    EqEq,
+    NotEq,
+    Lt,
+    Gt,
+    LtEq,
+    GtEq,
+    AndAnd,
+    OrOr,
+    Bang,
 
     // Delimiters
-    LeftParen,  // (
-    RightParen, // )
-    LeftBrace,  // {
-    RightBrace, // }
-    Semicolon,  // ;
-    Comma,      // ,
-    Arrow,      // ->
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Semicolon,
+    Comma,
+    Arrow,
 
-    // Comments and Documentation
-    DocComment(String), // /// comment
+    // Comments. The parser ignores `LineComment`; the formatter keeps both.
+    /// `/// text`: documentation for the next declaration. Holds the text
+    /// after the slashes with leading whitespace removed.
+    DocComment(String),
+    /// `// text`: holds the text after the slashes, unchanged.
+    LineComment(String),
 
-    // Special
-    Eof,     // End of file
-    Newline, // \n (for tracking lines)
+    Eof,
 }
 
-impl fmt::Display for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Token::Integer(n) => write!(f, "{}", n),
-            Token::String(s) => write!(f, "\"{}\"", s),
-            Token::Boolean(b) => write!(f, "{}", b),
-            Token::Variable(n) => write!(f, "v${}", n),
-            Token::Constant(n) => write!(f, "c${}", n),
-            Token::Function(n) => write!(f, "f${}", n),
-            Token::Fn => write!(f, "fn"),
-            Token::Main => write!(f, "main"),
-            Token::Ret => write!(f, "ret"),
-            Token::Int => write!(f, "int"),
-            Token::Str => write!(f, "str"),
-            Token::Bool => write!(f, "bool"),
-            Token::True => write!(f, "true"),
-            Token::False => write!(f, "false"),
-            Token::If => write!(f, "if"),
-            Token::Else => write!(f, "else"),
-            Token::Describe => write!(f, "describe"),
-            Token::Print => write!(f, "print"),
-            Token::Plus => write!(f, "+"),
-            Token::Minus => write!(f, "-"),
-            Token::Multiply => write!(f, "*"),
-            Token::Divide => write!(f, "/"),
-            Token::Assign => write!(f, "="),
-            Token::Equal => write!(f, "=="),
-            Token::NotEqual => write!(f, "!="),
-            Token::Less => write!(f, "<"),
-            Token::Greater => write!(f, ">"),
-            Token::LessEqual => write!(f, "<="),
-            Token::GreaterEqual => write!(f, ">="),
-            Token::And => write!(f, "&&"),
-            Token::Or => write!(f, "||"),
-            Token::Not => write!(f, "!"),
-            Token::LeftParen => write!(f, "("),
-            Token::RightParen => write!(f, ")"),
-            Token::LeftBrace => write!(f, "{{"),
-            Token::RightBrace => write!(f, "}}"),
-            Token::Semicolon => write!(f, ";"),
-            Token::Comma => write!(f, ","),
-            Token::Arrow => write!(f, "->"),
-            Token::DocComment(s) => write!(f, "/// {}", s),
-            Token::Eof => write!(f, "EOF"),
-            Token::Newline => write!(f, "\\n"),
-        }
-    }
-}
-
-impl Token {
-    /// Check if this token is a documentation comment
-    pub fn is_doc_comment(&self) -> bool {
-        matches!(self, Token::DocComment(_))
+impl TokenKind {
+    /// Keyword for an identifier, if it is one.
+    pub fn keyword(word: &str) -> Option<TokenKind> {
+        Some(match word {
+            "fn" => TokenKind::Fn,
+            "main" => TokenKind::Main,
+            "ret" => TokenKind::Ret,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "while" => TokenKind::While,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
+            "int" => TokenKind::TyInt,
+            "str" => TokenKind::TyStr,
+            "bool" => TokenKind::TyBool,
+            "describe" => TokenKind::Describe,
+            "print" => TokenKind::Print,
+            "read" => TokenKind::Read,
+            "len" => TokenKind::Len,
+            "push" => TokenKind::Push,
+            _ => return None,
+        })
     }
 
-    /// Check if this token represents an entity (variable, constant, or function)
-    pub fn is_entity(&self) -> bool {
+    pub fn is_comment(&self) -> bool {
+        matches!(self, TokenKind::DocComment(_) | TokenKind::LineComment(_))
+    }
+
+    /// Tokens that can end an operand. Used to tell a binary `-` from a
+    /// unary one when formatting.
+    pub fn ends_operand(&self) -> bool {
         matches!(
             self,
-            Token::Variable(_) | Token::Constant(_) | Token::Function(_)
+            TokenKind::Int(_)
+                | TokenKind::Str(_)
+                | TokenKind::Var(_)
+                | TokenKind::Const(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::RParen
+                | TokenKind::RBracket
         )
     }
 
-    /// Get the number from an entity token (variable, constant, or function)
-    pub fn entity_number(&self) -> Option<u32> {
+    /// Source text of the token, as the formatter writes it.
+    pub fn source_text(&self) -> String {
         match self {
-            Token::Variable(n) | Token::Constant(n) | Token::Function(n) => Some(*n),
-            _ => None,
+            TokenKind::Int(n) => n.to_string(),
+            TokenKind::Str(s) => format!("\"{}\"", crate::value::escape(s)),
+            TokenKind::DocComment(s) if s.is_empty() => "///".to_string(),
+            TokenKind::DocComment(s) => format!("/// {}", s),
+            TokenKind::LineComment(s) => format!("//{}", s),
+            other => other.to_string(),
         }
+    }
+}
+
+impl fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            TokenKind::Int(n) => return write!(f, "{}", n),
+            TokenKind::Str(s) => return write!(f, "\"{}\"", crate::value::escape(s)),
+            TokenKind::Var(n) => return write!(f, "v${}", n),
+            TokenKind::Const(n) => return write!(f, "c${}", n),
+            TokenKind::Func(n) => return write!(f, "f${}", n),
+            TokenKind::DocComment(_) => "doc comment",
+            TokenKind::LineComment(_) => "comment",
+            TokenKind::Fn => "fn",
+            TokenKind::Main => "main",
+            TokenKind::Ret => "ret",
+            TokenKind::If => "if",
+            TokenKind::Else => "else",
+            TokenKind::While => "while",
+            TokenKind::Break => "break",
+            TokenKind::Continue => "continue",
+            TokenKind::True => "true",
+            TokenKind::False => "false",
+            TokenKind::TyInt => "int",
+            TokenKind::TyStr => "str",
+            TokenKind::TyBool => "bool",
+            TokenKind::Describe => "describe",
+            TokenKind::Print => "print",
+            TokenKind::Read => "read",
+            TokenKind::Len => "len",
+            TokenKind::Push => "push",
+            TokenKind::Plus => "+",
+            TokenKind::Minus => "-",
+            TokenKind::Star => "*",
+            TokenKind::Slash => "/",
+            TokenKind::Percent => "%",
+            TokenKind::Assign => "=",
+            TokenKind::PlusAssign => "+=",
+            TokenKind::MinusAssign => "-=",
+            TokenKind::StarAssign => "*=",
+            TokenKind::SlashAssign => "/=",
+            TokenKind::PercentAssign => "%=",
+            TokenKind::EqEq => "==",
+            TokenKind::NotEq => "!=",
+            TokenKind::Lt => "<",
+            TokenKind::Gt => ">",
+            TokenKind::LtEq => "<=",
+            TokenKind::GtEq => ">=",
+            TokenKind::AndAnd => "&&",
+            TokenKind::OrOr => "||",
+            TokenKind::Bang => "!",
+            TokenKind::LParen => "(",
+            TokenKind::RParen => ")",
+            TokenKind::LBrace => "{",
+            TokenKind::RBrace => "}",
+            TokenKind::LBracket => "[",
+            TokenKind::RBracket => "]",
+            TokenKind::Semicolon => ";",
+            TokenKind::Comma => ",",
+            TokenKind::Arrow => "->",
+            TokenKind::Eof => "end of file",
+        };
+        f.write_str(text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+impl Token {
+    pub fn new(kind: TokenKind, span: Span) -> Self {
+        Token { kind, span }
     }
 }
 
@@ -142,31 +216,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_token_display() {
-        assert_eq!(Token::Variable(0).to_string(), "v$0");
-        assert_eq!(Token::Constant(1).to_string(), "c$1");
-        assert_eq!(Token::Function(2).to_string(), "f$2");
-        assert_eq!(Token::Integer(42).to_string(), "42");
-        assert_eq!(Token::String("hello".to_string()).to_string(), "\"hello\"");
-        assert_eq!(Token::Boolean(true).to_string(), "true");
-        assert_eq!(Token::Boolean(false).to_string(), "false");
-        assert_eq!(Token::Bool.to_string(), "bool");
-        assert_eq!(Token::If.to_string(), "if");
-        assert_eq!(Token::Equal.to_string(), "==");
-        assert_eq!(Token::And.to_string(), "&&");
+    fn displays_entities_and_symbols() {
+        assert_eq!(TokenKind::Var(0).to_string(), "v$0");
+        assert_eq!(TokenKind::Const(1).to_string(), "c$1");
+        assert_eq!(TokenKind::Func(2).to_string(), "f$2");
+        assert_eq!(TokenKind::PercentAssign.to_string(), "%=");
+        assert_eq!(TokenKind::Str("a\nb".into()).to_string(), "\"a\\nb\"");
+        assert_eq!(TokenKind::Eof.to_string(), "end of file");
     }
 
     #[test]
-    fn test_entity_methods() {
-        assert!(Token::Variable(0).is_entity());
-        assert!(Token::Constant(1).is_entity());
-        assert!(Token::Function(2).is_entity());
-        assert!(!Token::Int.is_entity());
-        assert!(!Token::Bool.is_entity());
-        assert!(!Token::String("test".to_string()).is_entity());
+    fn recognises_keywords() {
+        assert_eq!(TokenKind::keyword("while"), Some(TokenKind::While));
+        assert_eq!(TokenKind::keyword("int"), Some(TokenKind::TyInt));
+        assert_eq!(TokenKind::keyword("name"), None);
+    }
 
-        assert_eq!(Token::Variable(5).entity_number(), Some(5));
-        assert_eq!(Token::Int.entity_number(), None);
-        assert_eq!(Token::Boolean(true).entity_number(), None);
+    #[test]
+    fn source_text_round_trips_comments() {
+        assert_eq!(TokenKind::DocComment("Hi".into()).source_text(), "/// Hi");
+        assert_eq!(TokenKind::DocComment(String::new()).source_text(), "///");
+        assert_eq!(TokenKind::LineComment(" x".into()).source_text(), "// x");
     }
 }

@@ -1,59 +1,83 @@
-//! The zvar programming language compiler and runtime
+//! Compiler and runtime for 0var, a language without names.
 //!
-//! A bytecode programming language that uses numbered variables and eliminates naming.
+//! Every entity is a prefix and a number: `v$N` (variable), `c$N`
+//! (constant), `f$N` (function). The pipeline is
+//!
+//! ```text
+//! source -> lexer -> parser -> sema (resolve + type check) -> codegen -> vm
+//! ```
+//!
+//! The functions in this module run the whole pipeline:
+//!
+//! ```
+//! let program = zvar_lang::compile("main { print(6 * 7); }").unwrap();
+//! let output = zvar_lang::run_program(program, "").unwrap();
+//! assert_eq!(output, "42\n");
+//! ```
 
 pub mod cli;
 pub mod codegen;
+pub mod diagnostics;
 pub mod error;
 pub mod lexer;
 pub mod parser;
+pub mod repl;
+pub mod sema;
 pub mod span;
-pub mod symbol_table;
+pub mod tools;
 pub mod types;
+pub mod value;
 pub mod vm;
 
-// Re-export commonly used types
+pub use diagnostics::{Diagnostic, Severity};
 pub use error::{ZvarError, ZvarResult};
 pub use span::Span;
+pub use value::Value;
 
-/// Version information
+/// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const NAME: &str = env!("CARGO_PKG_NAME");
 
-/// Initialize the zvar compiler
-pub fn init() {
-    // Any global initialization can go here
+/// Source file extensions accepted by the compiler.
+pub const SOURCE_EXTENSIONS: [&str; 2] = ["0var", "zvar"];
+
+/// Parse and analyse source code. Returns the annotated tree and the entity
+/// information used by the tools.
+pub fn analyze(source: &str) -> ZvarResult<(parser::ast::Program, sema::ProgramInfo)> {
+    analyze_with(source, &sema::Options::default())
 }
 
-/// Convenience function to compile and run zvar source code
-pub fn run_source(source: &str) -> ZvarResult<()> {
-    let mut symbol_table = symbol_table::SymbolTable::new();
-    let mut parser = parser::Parser::new(source, &mut symbol_table)?;
-    let program = parser.parse_program()?;
-
-    let mut codegen = codegen::CodeGenerator::new();
-    let (bytecode, debug_info) = codegen.generate(&program, &symbol_table)?;
-
-    let mut vm = vm::VM::new();
-    vm.load(bytecode, Some(debug_info));
-    vm.run()?;
-
-    Ok(())
-}
-
-/// Convenience function to compile zvar source to bytecode
-pub fn compile_source(
+/// Like [`analyze`], with options (used by the REPL).
+pub fn analyze_with(
     source: &str,
-) -> ZvarResult<(
-    codegen::instruction::Bytecode,
-    codegen::debug_info::DebugInfo,
-)> {
-    let mut symbol_table = symbol_table::SymbolTable::new();
-    let mut parser = parser::Parser::new(source, &mut symbol_table)?;
-    let program = parser.parse_program()?;
+    options: &sema::Options,
+) -> ZvarResult<(parser::ast::Program, sema::ProgramInfo)> {
+    let (mut program, errors) = parser::parse(source);
+    if !errors.is_empty() {
+        return Err(ZvarError::Compile(errors));
+    }
+    let info = sema::analyze_with(&mut program, options).map_err(ZvarError::Compile)?;
+    Ok((program, info))
+}
 
-    let mut codegen = codegen::CodeGenerator::new();
-    codegen.generate(&program, &symbol_table)
+/// Compile source code to bytecode.
+pub fn compile(source: &str) -> ZvarResult<codegen::Program> {
+    let (program, info) = analyze(source)?;
+    Ok(codegen::generate(&program, &info))
+}
+
+/// Run a compiled program with the given standard input and return what it
+/// printed.
+pub fn run_program(program: codegen::Program, input: &str) -> ZvarResult<String> {
+    let mut output = Vec::new();
+    let mut vm = vm::Vm::new(program);
+    vm.run(Vec::new(), &mut input.as_bytes(), &mut output)?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+/// Compile and run source code with the given standard input and return what
+/// it printed.
+pub fn run_source(source: &str, input: &str) -> ZvarResult<String> {
+    run_program(compile(source)?, input)
 }
 
 #[cfg(test)]
@@ -61,54 +85,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_version_info() {
-        assert!(!VERSION.is_empty());
-        assert_eq!(NAME, "zvar-lang");
+    fn runs_a_complete_program() {
+        let source = r#"
+            /// Factorial
+            fn f$0(v$0 int) -> int {
+                if (v$0 <= 1) { ret 1; }
+                ret v$0 * f$0(v$0 - 1);
+            }
+            main {
+                int v$0 = 1;
+                while (v$0 <= 5) {
+                    print(f$0(v$0));
+                    v$0 += 1;
+                }
+            }
+        "#;
+        assert_eq!(run_source(source, "").unwrap(), "1\n2\n6\n24\n120\n");
     }
 
     #[test]
-    fn test_simple_program() {
-        let source = r#"
-        main {
-            int v$0 = 42;
-            print(v$0);
-        }
-        "#;
-
-        // This should compile and run without error
-        let result = run_source(source);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_arithmetic_program() {
-        let source = r#"
-        main {
-            int v$0 = 10;
-            int v$1 = 5;
-            v$0 = v$0 + v$1;
-            print(v$0);
-        }
-        "#;
-
-        let result = run_source(source);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_function_program() {
-        let source = r#"
-        fn f$0(v$0 int, v$1 int) -> int {
-            ret v$0 + v$1;
-        }
-
-        main {
-            int v$2 = f$0(5, 3);
-            print(v$2);
-        }
-        "#;
-
-        let result = run_source(source);
-        assert!(result.is_ok());
+    fn compile_errors_carry_all_diagnostics() {
+        let err = compile("main { int v$0 = true; print(v$7); }").unwrap_err();
+        assert_eq!(err.diagnostics().len(), 2);
     }
 }

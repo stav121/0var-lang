@@ -1,0 +1,42 @@
+/// Shows array literals, indexing, push, concatenation and value semantics.
+main {
+    /// Working list of numbers
+    int[] v$0 = [3, 1, 4];
+    print(v$0);
+    print("first element: " + str(v$0[0]));
+
+    v$0[1] = 10;
+    v$0[2] += 5;
+    print(v$0);
+
+    // push returns a new array, so the result has to be assigned back
+    v$0 = push(v$0, 1);
+    print(v$0);
+    print("length: " + str(len(v$0)));
+
+    /// The list joined with two more values
+    int[] v$1 = v$0 + [5, 9];
+    print(v$1);
+
+    /// Two rows of three columns
+    int[][] v$2 = [[1, 2, 3], [4, 5, 6]];
+    print("row 1, column 2: " + str(v$2[1][2]));
+    v$2[0][0] = 7;
+    print(v$2);
+    print("columns: " + str(len(v$2[0])));
+
+    /// A copy of v$0, changed independently
+    int[] v$3 = v$0;
+    v$3[0] = 99;
+    print("original: " + str(v$0));
+    print("copy:     " + str(v$3));
+
+    /// Names, printed with quotes inside the array
+    str[] v$4 = ["ada", "alan"];
+    print(v$4);
+
+    /// Declared without a value, so it starts empty
+    int[] v$5;
+    print(v$5);
+    print(len(v$5));
+}

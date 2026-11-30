@@ -1,148 +1,73 @@
-//! Error types for the zvar language compiler
+//! Top-level error type.
 
-use crate::span::Span;
+use crate::{diagnostics::Diagnostic, span::Span};
 use thiserror::Error;
 
-/// Main error type for the zvar language
 #[derive(Error, Debug)]
 pub enum ZvarError {
-    // Lexer errors
-    #[error("Invalid number '{value}' at {span}")]
-    InvalidNumber { span: Span, value: String },
+    /// The source did not compile. Holds every error found, in source order.
+    #[error("{}", summarize(.0))]
+    Compile(Vec<Diagnostic>),
 
-    #[error("Unknown identifier '{name}' at {span}")]
-    UnknownIdentifier { span: Span, name: String },
-
-    #[error("Invalid entity number in '{entity}' at {span}")]
-    InvalidEntityNumber { span: Span, entity: String },
-
-    #[error("Unexpected character '{character}' at {span}")]
-    UnexpectedCharacter { span: Span, character: char },
-
-    // Parser errors
-    #[error("Expected {expected}, found {found} at {span}")]
-    UnexpectedToken {
-        span: Span,
-        expected: String,
-        found: String,
+    /// The program failed while running.
+    #[error("runtime error{}: {message}", location(.function, .span))]
+    Runtime {
+        message: String,
+        /// Function that was executing (`main` or `f$N`), when known.
+        function: Option<String>,
+        /// Source position of the failing instruction, when known.
+        span: Option<Span>,
     },
 
-    #[error("Missing semicolon at {span}")]
-    MissingSemicolon { span: Span },
+    /// A bytecode file could not be read or is malformed.
+    #[error("invalid bytecode: {0}")]
+    Bytecode(String),
 
-    #[error("Invalid assignment target at {span}")]
-    InvalidAssignmentTarget { span: Span },
-
-    #[error("Undefined entity '{name}' at {span}")]
-    UndefinedEntity { span: Span, name: String },
-
-    #[error("Entity '{name}' already defined at {span}")]
-    EntityAlreadyDefined {
-        span: Span,
-        name: String,
-        previous_span: Option<Span>,
-    },
-
-    #[error("Type mismatch at {span}: expected {expected}, found {found}")]
-    TypeMismatch {
-        span: Span,
-        expected: String,
-        found: String,
-    },
-
-    #[error(
-        "Wrong number of arguments for '{name}' at {span}: expected {expected}, found {found}"
-    )]
-    WrongArgumentCount {
-        span: Span,
-        name: String,
-        expected: usize,
-        found: usize,
-    },
-
-    // Codegen errors
-    #[error("Code generation failed: {message}")]
-    CodegenError { message: String },
-
-    // Runtime errors
-    #[error("Runtime error: {message}")]
-    RuntimeError { message: String },
-
-    #[error("Stack overflow")]
-    StackOverflow,
-
-    #[error("Stack underflow")]
-    StackUnderflow,
-
-    #[error("Division by zero{}", span.map_or(String::new(), |s| format!(" at {}", s)))]
-    DivisionByZero { span: Option<Span> },
-
-    #[error("Cannot assign to constant '{name}' at {span}")]
-    CannotAssignToConstant { span: Span, name: String },
-
-    // IO errors
-    #[error("IO error: {message}")]
-    IoError { message: String },
-
-    #[error("File error: {message}")]
-    FileError { message: String },
+    #[error("{0}")]
+    Io(String),
 }
 
 impl ZvarError {
-    /// Get the span associated with this error, if any
-    pub fn span(&self) -> Option<Span> {
-        match self {
-            ZvarError::InvalidNumber { span, .. } => Some(*span),
-            ZvarError::UnknownIdentifier { span, .. } => Some(*span),
-            ZvarError::InvalidEntityNumber { span, .. } => Some(*span),
-            ZvarError::UnexpectedCharacter { span, .. } => Some(*span),
-            ZvarError::UnexpectedToken { span, .. } => Some(*span),
-            ZvarError::MissingSemicolon { span } => Some(*span),
-            ZvarError::InvalidAssignmentTarget { span } => Some(*span),
-            ZvarError::UndefinedEntity { span, .. } => Some(*span),
-            ZvarError::EntityAlreadyDefined { span, .. } => Some(*span),
-            ZvarError::TypeMismatch { span, .. } => Some(*span),
-            ZvarError::WrongArgumentCount { span, .. } => Some(*span),
-            ZvarError::CannotAssignToConstant { span, .. } => Some(*span),
-            ZvarError::DivisionByZero { span, .. } => *span,
-            _ => None,
-        }
-    }
-
-    /// Check if this is a compile-time error
-    pub fn is_compile_time(&self) -> bool {
-        match self {
-            ZvarError::RuntimeError { .. }
-            | ZvarError::StackOverflow
-            | ZvarError::StackUnderflow => false,
-            _ => true,
-        }
-    }
-
-    /// Create a simple runtime error
     pub fn runtime(message: impl Into<String>) -> Self {
-        ZvarError::RuntimeError {
+        ZvarError::Runtime {
             message: message.into(),
+            function: None,
+            span: None,
         }
     }
 
-    /// Create a file error
-    pub fn file_error(message: impl Into<String>) -> Self {
-        ZvarError::FileError {
-            message: message.into(),
+    /// Compile diagnostics, if this is a compile error.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        match self {
+            ZvarError::Compile(diags) => diags,
+            _ => &[],
         }
     }
 }
 
 impl From<std::io::Error> for ZvarError {
     fn from(err: std::io::Error) -> Self {
-        ZvarError::IoError {
-            message: err.to_string(),
-        }
+        ZvarError::Io(err.to_string())
     }
 }
 
-/// Result type alias for zvar operations
+fn summarize(diags: &[Diagnostic]) -> String {
+    diags
+        .iter()
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn location(function: &Option<String>, span: &Option<Span>) -> String {
+    match (function, span) {
+        (Some(f), Some(s)) if !s.is_unknown() => format!(" in {} at {}", f, s),
+        (Some(f), _) => format!(" in {}", f),
+        (None, Some(s)) if !s.is_unknown() => format!(" at {}", s),
+        _ => String::new(),
+    }
+}
+
 pub type ZvarResult<T> = Result<T, ZvarError>;
 
 #[cfg(test)]
@@ -150,37 +75,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_error_span_extraction() {
-        let span = Span::new(1, 5, 1, 10);
-        let error = ZvarError::InvalidNumber {
-            span,
-            value: "abc".to_string(),
+    fn runtime_error_message_includes_location() {
+        let err = ZvarError::Runtime {
+            message: "division by zero".into(),
+            function: Some("f$1".into()),
+            span: Some(Span::new(0, 1, 4, 9)),
         };
-
-        assert_eq!(error.span(), Some(span));
+        assert_eq!(
+            err.to_string(),
+            "runtime error in f$1 at 4:9: division by zero"
+        );
+        assert_eq!(
+            ZvarError::runtime("x").to_string(),
+            "runtime error: x".to_string()
+        );
     }
 
     #[test]
-    fn test_compile_time_error_detection() {
-        let error = ZvarError::RuntimeError {
-            message: "test".to_string(),
-        };
-        assert!(!error.is_compile_time());
-
-        let error = ZvarError::UnexpectedToken {
-            span: Span::new(1, 1, 1, 1),
-            expected: "int".to_string(),
-            found: "fn".to_string(),
-        };
-        assert!(error.is_compile_time());
-    }
-
-    #[test]
-    fn test_error_creation_helpers() {
-        let error = ZvarError::runtime("test message");
-        match error {
-            ZvarError::RuntimeError { message } => assert_eq!(message, "test message"),
-            _ => panic!("Wrong error type"),
-        }
+    fn compile_error_lists_each_diagnostic() {
+        let err = ZvarError::Compile(vec![
+            Diagnostic::error("first", Span::new(0, 1, 1, 1)),
+            Diagnostic::error("second", Span::new(2, 3, 2, 1)),
+        ]);
+        assert_eq!(err.to_string(), "error: first at 1:1\nerror: second at 2:1");
+        assert_eq!(err.diagnostics().len(), 2);
     }
 }

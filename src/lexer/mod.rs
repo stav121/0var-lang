@@ -1,436 +1,362 @@
-//! Lexical analyzer for the zvar language
+//! Lexer: turns source text into tokens with spans.
+//!
+//! Newlines are plain whitespace. Comments are kept as tokens so that the
+//! formatter can reproduce them; [`tokenize`] returns them and the parser
+//! drops line comments itself. The lexer reports every error it finds and
+//! keeps going, so one stray character does not hide later problems.
 
 pub mod token;
 
-use crate::error::ZvarError;
+use crate::diagnostics::Diagnostic;
 use crate::span::Span;
-use token::Token;
+pub use token::{Token, TokenKind};
 
-pub struct Lexer<'a> {
-    input: &'a str,
-    position: usize, // Current position in input
-    current_char: Option<char>,
+/// Tokenize `source`. Returns all tokens (ending with `Eof`) and any errors.
+pub fn tokenize(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let mut lexer = Lexer::new(source);
+    let mut tokens = Vec::new();
+    loop {
+        let token = lexer.next_token();
+        let done = token.kind == TokenKind::Eof;
+        tokens.push(token);
+        if done {
+            break;
+        }
+    }
+    (tokens, lexer.errors)
+}
+
+struct Lexer<'a> {
+    source: &'a str,
+    /// Byte offset of the next unread character.
+    pos: usize,
+    line: u32,
+    column: u32,
+    errors: Vec<Diagnostic>,
+}
+
+/// Start of a token: byte offset, line and column.
+#[derive(Clone, Copy)]
+struct Mark {
+    pos: usize,
     line: u32,
     column: u32,
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(input: &'a str) -> Self {
-        let mut lexer = Lexer {
-            input,
-            position: 0,
-            current_char: None,
+    fn new(source: &'a str) -> Self {
+        // Skip a UTF-8 byte order mark, which some editors write.
+        let pos = if source.starts_with('\u{feff}') { 3 } else { 0 };
+        Lexer {
+            source,
+            pos,
             line: 1,
             column: 1,
-        };
-        lexer.current_char = lexer.input.chars().next();
-        lexer
-    }
-
-    /// Advance to the next character
-    fn advance(&mut self) {
-        if let Some(ch) = self.current_char {
-            if ch == '\n' {
-                self.line += 1;
-                self.column = 1;
-            } else {
-                self.column += 1;
-            }
+            errors: Vec::new(),
         }
-
-        self.position += 1;
-        self.current_char = self.input.chars().nth(self.position);
     }
 
-    /// Peek at the next character without advancing
     fn peek(&self) -> Option<char> {
-        self.input.chars().nth(self.position + 1)
+        self.source[self.pos..].chars().next()
     }
 
-    /// Skip whitespace (except newlines, which we track)
-    fn skip_whitespace(&mut self) {
-        while let Some(ch) = self.current_char {
-            if ch.is_whitespace() && ch != '\n' {
-                self.advance();
-            } else {
-                break;
-            }
+    fn peek_at(&self, n: usize) -> Option<char> {
+        self.source[self.pos..].chars().nth(n)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        // A lone '\r' (old Mac line ending) also ends a line.
+        let lone_cr = ch == '\r' && self.peek() != Some('\n');
+        if ch == '\n' || lone_cr {
+            self.line += 1;
+            self.column = 1;
+        } else {
+            self.column += 1;
+        }
+        Some(ch)
+    }
+
+    fn eat(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.bump();
+            true
+        } else {
+            false
         }
     }
 
-    /// Read a number literal
-    fn read_number(&mut self) -> Result<i64, ZvarError> {
-        let start_pos = self.position;
-        let start_col = self.column;
-
-        while let Some(ch) = self.current_char {
-            if ch.is_ascii_digit() {
-                self.advance();
-            } else {
-                break;
-            }
+    fn mark(&self) -> Mark {
+        Mark {
+            pos: self.pos,
+            line: self.line,
+            column: self.column,
         }
-
-        let number_str = &self.input[start_pos..self.position];
-        number_str.parse().map_err(|_| ZvarError::InvalidNumber {
-            span: Span::new(self.line, start_col, self.line, self.column - 1),
-            value: number_str.to_string(),
-        })
     }
 
-    /// Read a string literal
-    fn read_string_literal(&mut self) -> Result<String, ZvarError> {
-        let start_line = self.line;
-        let start_col = self.column;
-
-        self.advance(); // Skip opening quote
-        let start_pos = self.position;
-
-        while let Some(ch) = self.current_char {
-            if ch == '"' {
-                let content = self.input[start_pos..self.position].to_string();
-                self.advance(); // Skip closing quote
-                return Ok(content);
-            } else if ch == '\n' {
-                return Err(ZvarError::UnexpectedToken {
-                    span: Span::new(start_line, start_col, self.line, self.column),
-                    expected: "closing quote before newline".to_string(),
-                    found: "newline".to_string(),
-                });
-            } else if ch == '\\' {
-                // Handle escape sequences
-                self.advance(); // Skip backslash
-                if let Some(escaped) = self.current_char {
-                    match escaped {
-                        'n' | 't' | 'r' | '\\' | '"' => {
-                            self.advance(); // Skip escaped character
-                        }
-                        _ => {
-                            return Err(ZvarError::UnexpectedCharacter {
-                                span: Span::new(self.line, self.column, self.line, self.column),
-                                character: escaped,
-                            });
-                        }
-                    }
-                } else {
-                    return Err(ZvarError::UnexpectedToken {
-                        span: Span::new(start_line, start_col, self.line, self.column),
-                        expected: "escaped character".to_string(),
-                        found: "end of file".to_string(),
-                    });
-                }
-            } else {
-                self.advance();
-            }
-        }
-
-        Err(ZvarError::UnexpectedToken {
-            span: Span::new(start_line, start_col, self.line, self.column),
-            expected: "closing quote".to_string(),
-            found: "end of file".to_string(),
-        })
+    fn span_from(&self, mark: Mark) -> Span {
+        Span::new(mark.pos, self.pos, mark.line, mark.column)
     }
 
-    /// Read an identifier or entity (v$0, c$1, f$2, etc.)
-    fn read_identifier(&mut self) -> Result<Token, ZvarError> {
-        let start_pos = self.position;
-        let start_col = self.column;
-
-        // Read the identifier
-        while let Some(ch) = self.current_char {
-            if ch.is_alphanumeric() || ch == '_' || ch == '$' {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-
-        let identifier = &self.input[start_pos..self.position];
-
-        // Check if it's an entity (v$N, c$N, f$N)
-        if let Some(token) = self.parse_entity(identifier)? {
-            return Ok(token);
-        }
-
-        // Check for keywords
-        let token = match identifier {
-            "fn" => Token::Fn,
-            "main" => Token::Main,
-            "ret" => Token::Ret,
-            "int" => Token::Int,
-            "str" => Token::Str,
-            "bool" => Token::Bool,
-            "true" => Token::True,
-            "false" => Token::False,
-            "if" => Token::If,
-            "else" => Token::Else,
-            "describe" => Token::Describe,
-            "print" => Token::Print,
-            _ => {
-                return Err(ZvarError::UnknownIdentifier {
-                    span: Span::new(self.line, start_col, self.line, self.column - 1),
-                    name: identifier.to_string(),
-                });
-            }
-        };
-
-        Ok(token)
+    fn token(&self, kind: TokenKind, mark: Mark) -> Token {
+        Token::new(kind, self.span_from(mark))
     }
 
-    /// Parse entity tokens (v$N, c$N, f$N)
-    fn parse_entity(&self, identifier: &str) -> Result<Option<Token>, ZvarError> {
-        if identifier.len() < 3 {
-            return Ok(None);
-        }
-
-        let prefix = &identifier[0..1];
-        if &identifier[1..2] != "$" {
-            return Ok(None);
-        }
-
-        let number_str = &identifier[2..];
-        let number: u32 = number_str
-            .parse()
-            .map_err(|_| ZvarError::InvalidEntityNumber {
-                span: Span::new(
-                    self.line,
-                    self.column - identifier.len() as u32,
-                    self.line,
-                    self.column - 1,
-                ),
-                entity: identifier.to_string(),
-            })?;
-
-        let token = match prefix {
-            "v" => Token::Variable(number),
-            "c" => Token::Constant(number),
-            "f" => Token::Function(number),
-            _ => return Ok(None),
-        };
-
-        Ok(Some(token))
+    fn error(&mut self, message: impl Into<String>, span: Span) {
+        self.errors.push(Diagnostic::error(message, span));
     }
 
-    /// Read a documentation comment (///)
-    fn read_doc_comment(&mut self) -> Token {
-        // Skip the ///
-        self.advance(); // /
-        self.advance(); // /
-        self.advance(); // /
-
-        // Skip any immediate whitespace
-        while let Some(ch) = self.current_char {
-            if ch == ' ' || ch == '\t' {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-
-        // Read until end of line
-        let start_pos = self.position;
-        while let Some(ch) = self.current_char {
-            if ch == '\n' {
-                break;
-            }
-            self.advance();
-        }
-
-        let comment = self.input[start_pos..self.position].to_string();
-        Token::DocComment(comment)
-    }
-
-    /// Get the next token
-    pub fn next_token(&mut self) -> Result<Token, ZvarError> {
+    fn next_token(&mut self) -> Token {
         loop {
-            match self.current_char {
-                None => return Ok(Token::Eof),
+            while self.peek().is_some_and(char::is_whitespace) {
+                self.bump();
+            }
+            let mark = self.mark();
+            let Some(ch) = self.bump() else {
+                return self.token(TokenKind::Eof, mark);
+            };
 
-                Some(ch) if ch.is_whitespace() => {
-                    if ch == '\n' {
-                        self.advance();
-                        return Ok(Token::Newline);
-                    } else {
-                        self.skip_whitespace();
-                    }
+            let kind = match ch {
+                '0'..='9' => self.number(mark),
+                '"' => self.string(mark),
+                c if c.is_alphabetic() || c == '_' => self.word(mark),
+                '/' if self.peek() == Some('/') => self.comment(),
+                '+' => self.with_assign(TokenKind::Plus, TokenKind::PlusAssign),
+                '-' if self.eat('>') => Some(TokenKind::Arrow),
+                '-' => self.with_assign(TokenKind::Minus, TokenKind::MinusAssign),
+                '*' => self.with_assign(TokenKind::Star, TokenKind::StarAssign),
+                '/' => self.with_assign(TokenKind::Slash, TokenKind::SlashAssign),
+                '%' => self.with_assign(TokenKind::Percent, TokenKind::PercentAssign),
+                '=' => self.with_assign(TokenKind::Assign, TokenKind::EqEq),
+                '!' => self.with_assign(TokenKind::Bang, TokenKind::NotEq),
+                '<' => self.with_assign(TokenKind::Lt, TokenKind::LtEq),
+                '>' => self.with_assign(TokenKind::Gt, TokenKind::GtEq),
+                '&' if self.eat('&') => Some(TokenKind::AndAnd),
+                '|' if self.eat('|') => Some(TokenKind::OrOr),
+                '(' => Some(TokenKind::LParen),
+                ')' => Some(TokenKind::RParen),
+                '{' => Some(TokenKind::LBrace),
+                '}' => Some(TokenKind::RBrace),
+                '[' => Some(TokenKind::LBracket),
+                ']' => Some(TokenKind::RBracket),
+                ';' => Some(TokenKind::Semicolon),
+                ',' => Some(TokenKind::Comma),
+                '&' | '|' => {
+                    let span = self.span_from(mark);
+                    self.errors.push(
+                        Diagnostic::error(format!("unexpected character '{}'", ch), span)
+                            .with_help(format!("did you mean '{}{}'?", ch, ch)),
+                    );
+                    None
                 }
-
-                Some(ch) if ch.is_ascii_digit() => {
-                    let number = self.read_number()?;
-                    return Ok(Token::Integer(number));
+                other => {
+                    let span = self.span_from(mark);
+                    self.error(format!("unexpected character '{}'", other), span);
+                    None
                 }
+            };
 
-                Some('=') => {
-                    if self.peek() == Some('=') {
-                        self.advance(); // =
-                        self.advance(); // =
-                        return Ok(Token::Equal);
-                    } else {
-                        self.advance();
-                        return Ok(Token::Assign);
-                    }
-                }
+            if let Some(kind) = kind {
+                return self.token(kind, mark);
+            }
+            // On error, skip the bad input and try the next token.
+        }
+    }
 
-                Some('!') => {
-                    if self.peek() == Some('=') {
-                        self.advance(); // !
-                        self.advance(); // =
-                        return Ok(Token::NotEqual);
-                    } else {
-                        self.advance();
-                        return Ok(Token::Not);
-                    }
-                }
+    /// `op` alone, or `op_eq` if followed by `=`.
+    fn with_assign(&mut self, op: TokenKind, op_eq: TokenKind) -> Option<TokenKind> {
+        if self.eat('=') {
+            Some(op_eq)
+        } else {
+            Some(op)
+        }
+    }
 
-                Some('<') => {
-                    if self.peek() == Some('=') {
-                        self.advance(); // <
-                        self.advance(); // =
-                        return Ok(Token::LessEqual);
-                    } else {
-                        self.advance();
-                        return Ok(Token::Less);
-                    }
-                }
+    fn number(&mut self, mark: Mark) -> Option<TokenKind> {
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
+        }
+        if self.peek().is_some_and(|c| c.is_alphabetic() || c == '_') {
+            while self.peek().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                self.bump();
+            }
+            let span = self.span_from(mark);
+            let text = &self.source[mark.pos..self.pos];
+            self.error(format!("invalid number '{}'", text), span);
+            return None;
+        }
+        let text = &self.source[mark.pos..self.pos];
+        match text.parse::<i64>() {
+            Ok(n) => Some(TokenKind::Int(n)),
+            Err(_) => {
+                let span = self.span_from(mark);
+                let message = format!(
+                    "integer literal {} does not fit in a 64-bit int (max {})",
+                    text,
+                    i64::MAX
+                );
+                self.error(message, span);
+                None
+            }
+        }
+    }
 
-                Some('>') => {
-                    if self.peek() == Some('=') {
-                        self.advance(); // >
-                        self.advance(); // =
-                        return Ok(Token::GreaterEqual);
-                    } else {
-                        self.advance();
-                        return Ok(Token::Greater);
-                    }
-                }
-
-                Some('&') => {
-                    if self.peek() == Some('&') {
-                        self.advance(); // &
-                        self.advance(); // &
-                        return Ok(Token::And);
-                    } else {
-                        return Err(ZvarError::UnexpectedCharacter {
-                            span: Span::new(self.line, self.column, self.line, self.column),
-                            character: '&',
-                        });
-                    }
-                }
-
-                Some('|') => {
-                    if self.peek() == Some('|') {
-                        self.advance(); // |
-                        self.advance(); // |
-                        return Ok(Token::Or);
-                    } else {
-                        return Err(ZvarError::UnexpectedCharacter {
-                            span: Span::new(self.line, self.column, self.line, self.column),
-                            character: '|',
-                        });
-                    }
+    fn string(&mut self, mark: Mark) -> Option<TokenKind> {
+        let mut value = String::new();
+        let mut ok = true;
+        loop {
+            match self.peek() {
+                None | Some('\n') => {
+                    let span = self.span_from(mark);
+                    self.errors.push(
+                        Diagnostic::error("unterminated string literal", span)
+                            .with_help("close the string with \" on the same line"),
+                    );
+                    return None;
                 }
                 Some('"') => {
-                    let string_literal = self.read_string_literal()?;
-                    return Ok(Token::String(string_literal));
+                    self.bump();
+                    break;
                 }
-
-                Some(ch) if ch.is_alphabetic() || ch == '_' => {
-                    return self.read_identifier();
-                }
-
-                Some('/') => {
-                    if self.peek() == Some('/') {
-                        self.advance(); // First /
-                        if self.peek() == Some('/') {
-                            // Documentation comment ///
-                            return Ok(self.read_doc_comment());
-                        } else {
-                            // Regular comment //, skip to end of line
-                            while let Some(ch) = self.current_char {
-                                if ch == '\n' {
-                                    break;
-                                }
-                                self.advance();
-                            }
+                Some('\\') => {
+                    let escape_mark = self.mark();
+                    self.bump();
+                    match self.bump() {
+                        Some('n') => value.push('\n'),
+                        Some('t') => value.push('\t'),
+                        Some('r') => value.push('\r'),
+                        Some('0') => value.push('\0'),
+                        Some('\\') => value.push('\\'),
+                        Some('"') => value.push('"'),
+                        Some(other) if other != '\n' => {
+                            let span = self.span_from(escape_mark);
+                            self.errors.push(
+                                Diagnostic::error(
+                                    format!("unknown escape sequence '\\{}'", other),
+                                    span,
+                                )
+                                .with_help("supported escapes: \\n \\t \\r \\0 \\\\ \\\""),
+                            );
+                            ok = false;
                         }
-                    } else {
-                        self.advance();
-                        return Ok(Token::Divide);
+                        _ => {
+                            let span = self.span_from(mark);
+                            self.error("unterminated string literal", span);
+                            return None;
+                        }
                     }
                 }
+                Some(c) => {
+                    self.bump();
+                    value.push(c);
+                }
+            }
+        }
+        ok.then_some(TokenKind::Str(value))
+    }
 
-                Some('+') => {
-                    self.advance();
-                    return Ok(Token::Plus);
-                }
-                Some('-') => {
-                    if self.peek() == Some('>') {
-                        self.advance(); // -
-                        self.advance(); // >
-                        return Ok(Token::Arrow);
-                    } else {
-                        self.advance();
-                        return Ok(Token::Minus);
-                    }
-                }
-                Some('*') => {
-                    self.advance();
-                    return Ok(Token::Multiply);
-                }
-                Some('=') => {
-                    self.advance();
-                    return Ok(Token::Assign);
-                }
-                Some('(') => {
-                    self.advance();
-                    return Ok(Token::LeftParen);
-                }
-                Some(')') => {
-                    self.advance();
-                    return Ok(Token::RightParen);
-                }
-                Some('{') => {
-                    self.advance();
-                    return Ok(Token::LeftBrace);
-                }
-                Some('}') => {
-                    self.advance();
-                    return Ok(Token::RightBrace);
-                }
-                Some(';') => {
-                    self.advance();
-                    return Ok(Token::Semicolon);
-                }
-                Some(',') => {
-                    self.advance();
-                    return Ok(Token::Comma);
-                }
+    fn word(&mut self, mark: Mark) -> Option<TokenKind> {
+        while self.peek().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            self.bump();
+        }
+        let word = &self.source[mark.pos..self.pos];
 
-                Some(ch) => {
-                    return Err(ZvarError::UnexpectedCharacter {
-                        span: Span::new(self.line, self.column, self.line, self.column),
-                        character: ch,
-                    });
-                }
+        if self.peek() == Some('$') {
+            return self.entity(mark, word);
+        }
+        if let Some(keyword) = TokenKind::keyword(word) {
+            return Some(keyword);
+        }
+
+        let span = self.span_from(mark);
+        let message = format!("unknown word '{}'", word);
+        self.errors.push(Diagnostic::error(message, span).with_help(
+            "0var has no names: use v$N for variables, c$N for constants and f$N for functions",
+        ));
+        None
+    }
+
+    fn entity(&mut self, mark: Mark, prefix: &str) -> Option<TokenKind> {
+        let prefix = prefix.to_string();
+        self.bump(); // '$'
+        let digits_start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
+        }
+        // Consume trailing identifier characters so the error covers them.
+        let mut trailing = false;
+        while self.peek().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            self.bump();
+            trailing = true;
+        }
+        let span = self.span_from(mark);
+        let digits = &self.source[digits_start..self.pos];
+        let text = &self.source[mark.pos..self.pos];
+
+        let make: fn(u32) -> TokenKind = match prefix.as_str() {
+            "v" => TokenKind::Var,
+            "c" => TokenKind::Const,
+            "f" => TokenKind::Func,
+            _ => {
+                self.errors.push(
+                    Diagnostic::error(format!("unknown entity prefix in '{}'", text), span)
+                        .with_help(
+                            "entities start with v$ (variable), c$ (constant) or f$ (function)",
+                        ),
+                );
+                return None;
+            }
+        };
+        if digits.is_empty() || trailing {
+            self.errors.push(
+                Diagnostic::error(format!("invalid entity '{}'", text), span).with_help(format!(
+                    "write a number after the $, for example {}$0",
+                    prefix
+                )),
+            );
+            return None;
+        }
+        if digits.len() > 1 && digits.starts_with('0') {
+            self.error(
+                format!("entity number in '{}' must not have leading zeros", text),
+                span,
+            );
+            return None;
+        }
+        match digits.parse::<u32>() {
+            Ok(n) => Some(make(n)),
+            Err(_) => {
+                self.error(
+                    format!(
+                        "entity number in '{}' is too large (max {})",
+                        text,
+                        u32::MAX
+                    ),
+                    span,
+                );
+                None
             }
         }
     }
 
-    /// Tokenize the entire input
-    pub fn tokenize(&mut self) -> Result<Vec<Token>, ZvarError> {
-        let mut tokens = Vec::new();
-
-        loop {
-            let token = self.next_token()?;
-            let is_eof = matches!(token, Token::Eof);
-            tokens.push(token);
-
-            if is_eof {
-                break;
-            }
+    /// Called after the first `/` when the next character is also `/`.
+    fn comment(&mut self) -> Option<TokenKind> {
+        self.bump(); // second '/'
+        let is_doc = self.peek() == Some('/') && self.peek_at(1) != Some('/');
+        if is_doc {
+            self.bump(); // third '/'
         }
-
-        Ok(tokens)
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c != '\n') {
+            self.bump();
+        }
+        let text = self.source[start..self.pos].trim_end_matches('\r');
+        if is_doc {
+            Some(TokenKind::DocComment(text.trim().to_string()))
+        } else {
+            Some(TokenKind::LineComment(text.trim_end().to_string()))
+        }
     }
 }
 
@@ -438,66 +364,165 @@ impl<'a> Lexer<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_basic_tokens() {
-        let mut lexer = Lexer::new("+ - * / = ( ) { } ; ,");
-        let tokens = lexer.tokenize().unwrap();
+    fn kinds(source: &str) -> Vec<TokenKind> {
+        let (tokens, errors) = tokenize(source);
+        assert!(errors.is_empty(), "unexpected errors: {:?}", errors);
+        tokens.into_iter().map(|t| t.kind).collect()
+    }
 
-        assert_eq!(tokens[0], Token::Plus);
-        assert_eq!(tokens[1], Token::Minus);
-        assert_eq!(tokens[2], Token::Multiply);
-        assert_eq!(tokens[3], Token::Divide);
-        assert_eq!(tokens[4], Token::Assign);
+    fn errors(source: &str) -> Vec<String> {
+        tokenize(source).1.into_iter().map(|d| d.message).collect()
     }
 
     #[test]
-    fn test_entities() {
-        let mut lexer = Lexer::new("v$0 c$1 f$2");
-        let tokens = lexer.tokenize().unwrap();
-
-        assert_eq!(tokens[0], Token::Variable(0));
-        assert_eq!(tokens[1], Token::Constant(1));
-        assert_eq!(tokens[2], Token::Function(2));
-    }
-
-    #[test]
-    fn test_keywords() {
-        let mut lexer = Lexer::new("fn main ret int describe print");
-        let tokens = lexer.tokenize().unwrap();
-
-        assert_eq!(tokens[0], Token::Fn);
-        assert_eq!(tokens[1], Token::Main);
-        assert_eq!(tokens[2], Token::Ret);
-        assert_eq!(tokens[3], Token::Int);
-        assert_eq!(tokens[4], Token::Describe);
-        assert_eq!(tokens[5], Token::Print);
-    }
-
-    #[test]
-    fn test_string_literals() {
-        let mut lexer = Lexer::new(r#""hello world" "test""#);
-        let tokens = lexer.tokenize().unwrap();
-
-        assert_eq!(tokens[0], Token::String("hello world".to_string()));
-        assert_eq!(tokens[1], Token::String("test".to_string()));
-    }
-
-    #[test]
-    fn test_string_with_spaces() {
-        let mut lexer = Lexer::new(r#""hello world with spaces""#);
-        let tokens = lexer.tokenize().unwrap();
-
+    fn lexes_operators_including_compound_assignment() {
+        use TokenKind::*;
         assert_eq!(
-            tokens[0],
-            Token::String("hello world with spaces".to_string())
+            kinds("+ += - -= -> * *= / /= % %= = == ! != < <= > >= && ||"),
+            vec![
+                Plus,
+                PlusAssign,
+                Minus,
+                MinusAssign,
+                Arrow,
+                Star,
+                StarAssign,
+                Slash,
+                SlashAssign,
+                Percent,
+                PercentAssign,
+                Assign,
+                EqEq,
+                Bang,
+                NotEq,
+                Lt,
+                LtEq,
+                Gt,
+                GtEq,
+                AndAnd,
+                OrOr,
+                Eof
+            ]
         );
     }
 
     #[test]
-    fn test_empty_string() {
-        let mut lexer = Lexer::new(r#""""#);
-        let tokens = lexer.tokenize().unwrap();
+    fn lexes_entities_keywords_and_delimiters() {
+        use TokenKind::*;
+        assert_eq!(
+            kinds("fn f$2(v$0 int[]) { ret c$10; }"),
+            vec![
+                Fn,
+                Func(2),
+                LParen,
+                Var(0),
+                TyInt,
+                LBracket,
+                RBracket,
+                RParen,
+                LBrace,
+                Ret,
+                Const(10),
+                Semicolon,
+                RBrace,
+                Eof
+            ]
+        );
+        assert_eq!(
+            kinds("while break continue read len push str bool"),
+            vec![While, Break, Continue, Read, Len, Push, TyStr, TyBool, Eof]
+        );
+    }
 
-        assert_eq!(tokens[0], Token::String("".to_string()));
+    #[test]
+    fn newlines_are_whitespace() {
+        assert_eq!(
+            kinds("1\n+\n2"),
+            vec![
+                TokenKind::Int(1),
+                TokenKind::Plus,
+                TokenKind::Int(2),
+                TokenKind::Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_string_escapes() {
+        assert_eq!(
+            kinds(r#""a\nb\t\"q\"\\""#)[0],
+            TokenKind::Str("a\nb\t\"q\"\\".into())
+        );
+    }
+
+    #[test]
+    fn handles_non_ascii_text_and_tracks_columns_in_characters() {
+        let (tokens, errors) = tokenize("\"café\" v$1");
+        assert!(errors.is_empty());
+        assert_eq!(tokens[0].kind, TokenKind::Str("café".into()));
+        assert_eq!(tokens[1].span.column, 8);
+        assert_eq!(
+            &"\"café\" v$1"[tokens[1].span.start..tokens[1].span.end],
+            "v$1"
+        );
+    }
+
+    #[test]
+    fn records_line_and_column_of_each_token() {
+        let (tokens, _) = tokenize("main {\n    print(1);\n}");
+        let print = &tokens[2];
+        assert_eq!(print.kind, TokenKind::Print);
+        assert_eq!((print.span.line, print.span.column), (2, 5));
+    }
+
+    #[test]
+    fn doc_comments_keep_all_text_and_line_comments_are_tokens() {
+        assert_eq!(
+            kinds("///Hello\n/// spaced  \n// plain\n//// four"),
+            vec![
+                TokenKind::DocComment("Hello".into()),
+                TokenKind::DocComment("spaced".into()),
+                TokenKind::LineComment(" plain".into()),
+                TokenKind::LineComment("// four".into()),
+                TokenKind::Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_bad_input_and_continues() {
+        let (tokens, errs) = tokenize("name @ v$ v$01 x$1 & 99999999999999999999 v$1");
+        assert_eq!(errs.len(), 7, "{:?}", errs);
+        assert_eq!(tokens[0].kind, TokenKind::Var(1));
+        assert!(errs[0].message.contains("unknown word 'name'"));
+        assert!(errs[0].help.as_deref().unwrap().contains("no names"));
+    }
+
+    #[test]
+    fn reports_string_errors() {
+        assert_eq!(errors("\"abc"), vec!["unterminated string literal"]);
+        assert_eq!(errors("\"a\\qb\""), vec!["unknown escape sequence '\\q'"]);
+        assert_eq!(
+            errors("\"ab\ncd\""),
+            vec![
+                "unterminated string literal",
+                "unknown word 'cd'",
+                "unterminated string literal"
+            ]
+        );
+    }
+
+    #[test]
+    fn accepts_byte_order_mark_and_counts_all_line_endings() {
+        let (tokens, errors) = tokenize("\u{feff}main\r\nv$0\rv$1\nv$2");
+        assert!(errors.is_empty());
+        assert_eq!(tokens[0].kind, TokenKind::Main);
+        let lines: Vec<u32> = tokens.iter().map(|t| t.span.line).collect();
+        assert_eq!(lines, vec![1, 2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn rejects_numbers_glued_to_letters() {
+        assert_eq!(errors("12ab"), vec!["invalid number '12ab'"]);
     }
 }

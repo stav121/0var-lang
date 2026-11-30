@@ -9,5 +9,5 @@ main {
     v$0 = v$0 * c$0;
 
     describe(v$0, "Result of multiplication");
-    print(v$0);  // Should print 50
+    print(v$0); // Should print 50
 }

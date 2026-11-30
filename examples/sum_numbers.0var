@@ -1,0 +1,37 @@
+/// Reads one integer per line until an empty line or end of input,
+/// then prints the count, sum, minimum and maximum.
+main {
+    /// How many numbers were read
+    int v$0 = 0;
+    /// Running sum
+    int v$1 = 0;
+    /// Smallest number seen
+    int v$2 = 0;
+    /// Largest number seen
+    int v$3 = 0;
+    while (true) {
+        // read() also returns "" at end of input, so this ends either way
+        str v$4 = read();
+        if (v$4 == "") {
+            break;
+        }
+        int v$5 = int(v$4);
+        if (v$0 == 0 || v$5 < v$2) {
+            v$2 = v$5;
+        }
+        if (v$0 == 0 || v$5 > v$3) {
+            v$3 = v$5;
+        }
+        v$0 += 1;
+        v$1 += v$5;
+    }
+
+    if (v$0 == 0) {
+        print("no numbers");
+        ret;
+    }
+    print("count: " + str(v$0));
+    print("sum: " + str(v$1));
+    print("min: " + str(v$2));
+    print("max: " + str(v$3));
+}

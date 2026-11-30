@@ -1,0 +1,43 @@
+/// Counts the Collatz steps needed to reach 1.
+fn f$0(v$0 int) -> int {
+    /// Steps taken so far
+    int v$1 = 0;
+    while (v$0 != 1) {
+        if (v$0 % 2 == 0) {
+            v$0 /= 2;
+        } else {
+            v$0 = 3 * v$0 + 1;
+        }
+        v$1 += 1;
+    }
+    ret v$1;
+}
+
+/// Prints step counts for a few numbers and the longest chain below 30.
+main {
+    /// Starting numbers to report
+    int[] v$0 = [1, 6, 7, 27];
+    /// Index into v$0
+    int v$1 = 0;
+    while (v$1 < len(v$0)) {
+        print(str(v$0[v$1]) + " takes " + str(f$0(v$0[v$1])) + " steps");
+        v$1 += 1;
+    }
+
+    /// Start with the most steps found so far
+    int v$2 = 1;
+    /// Steps for v$2
+    int v$3 = 0;
+    /// Candidate start
+    int v$4 = 1;
+    while (v$4 < 30) {
+        int v$5 = f$0(v$4);
+        // strict comparison keeps the smallest start on a tie
+        if (v$5 > v$3) {
+            v$2 = v$4;
+            v$3 = v$5;
+        }
+        v$4 += 1;
+    }
+    print("longest chain below 30 starts at " + str(v$2) + " with " + str(v$3) + " steps");
+}

@@ -1,0 +1,29 @@
+/// Greatest common divisor by Euclid's algorithm.
+fn f$0(v$0 int, v$1 int) -> int {
+    while (v$1 != 0) {
+        int v$2 = v$0 % v$1;
+        v$0 = v$1;
+        v$1 = v$2;
+    }
+    ret v$0;
+}
+
+/// Least common multiple, computed from the greatest common divisor.
+fn f$1(v$0 int, v$1 int) -> int {
+    // divide before multiplying to keep the intermediate value small
+    ret v$0 / f$0(v$0, v$1) * v$1;
+}
+
+/// Prints the gcd and lcm of a few pairs.
+main {
+    /// Pairs of numbers to test
+    int[][] v$0 = [[48, 18], [17, 5], [100, 75], [21, 6]];
+    /// Index of the current pair
+    int v$1 = 0;
+    while (v$1 < len(v$0)) {
+        int v$2 = v$0[v$1][0];
+        int v$3 = v$0[v$1][1];
+        print("gcd(" + str(v$2) + ", " + str(v$3) + ") = " + str(f$0(v$2, v$3)) + ", lcm = " + str(f$1(v$2, v$3)));
+        v$1 += 1;
+    }
+}

@@ -1,0 +1,42 @@
+/// Finds the primes up to 50 with the sieve of Eratosthenes.
+main {
+    /// Largest number checked
+    int c$0 = 50;
+
+    /// Entry i stays true while i may still be prime
+    bool[] v$0 = [];
+    /// Index used to fill the sieve
+    int v$1 = 0;
+    while (v$1 <= c$0) {
+        v$0 = push(v$0, v$1 >= 2);
+        v$1 += 1;
+    }
+
+    /// Current prime whose multiples are crossed out
+    int v$2 = 2;
+    // every composite up to c$0 has a factor no larger than its square root
+    while (v$2 * v$2 <= c$0) {
+        if (v$0[v$2]) {
+            // smaller multiples were already crossed out by smaller primes
+            int v$3 = v$2 * v$2;
+            while (v$3 <= c$0) {
+                v$0[v$3] = false;
+                v$3 += v$2;
+            }
+        }
+        v$2 += 1;
+    }
+
+    /// Primes collected from the sieve
+    int[] v$4 = [];
+    /// Index used to read the sieve
+    int v$5 = 0;
+    while (v$5 <= c$0) {
+        if (v$0[v$5]) {
+            v$4 = push(v$4, v$5);
+        }
+        v$5 += 1;
+    }
+    print(v$4);
+    print("primes up to " + str(c$0) + ": " + str(len(v$4)));
+}

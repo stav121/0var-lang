@@ -1,737 +1,733 @@
-//! Virtual machine for executing zvar bytecode
-
-pub mod builtins;
-pub mod stack;
-pub mod value;
+//! Stack-based virtual machine.
+//!
+//! Each call pushes a frame. A frame's locals live in one shared vector,
+//! starting at the frame's `base`; slots `0..arity` hold the arguments. The
+//! operand stack is shared by all frames.
+//!
+//! The VM checks every slot, index and stack access, so malformed bytecode
+//! (for example a corrupted `.zbc` file) produces an error, not a panic.
 
 use crate::{
-    codegen::{
-        debug_info::DebugInfo,
-        instruction::{Bytecode, Instruction},
-    },
+    codegen::{Instruction, Program},
     error::{ZvarError, ZvarResult},
+    value::Value,
 };
+use std::io::{BufRead, Write};
+use std::rc::Rc;
 
-use builtins::Builtins;
-use stack::Stack;
-use std::collections::HashMap;
-use value::Value;
+/// Resource limits that turn runaway programs into errors.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Maximum number of values on the operand stack.
+    pub max_stack: usize,
+    /// Maximum call depth.
+    pub max_frames: usize,
+}
 
-/// Virtual machine state
-#[derive(Debug)]
-pub struct VM {
-    /// Runtime stack
-    stack: Stack,
-    /// Variable storage (indexed by slot number)
-    variables: Vec<Option<Value>>,
-    /// Built-in functions
-    builtins: Builtins,
-    /// Function call stack for tracking returns
-    call_stack: Vec<CallFrame>,
-    /// Current instruction pointer
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_stack: 1 << 20,
+            max_frames: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    func: usize,
+    return_ip: usize,
+    base: usize,
+}
+
+pub struct Vm {
+    program: Program,
+    stack: Vec<Value>,
+    locals: Vec<Value>,
+    frames: Vec<Frame>,
     ip: usize,
-    /// Currently executing bytecode
-    bytecode: Option<Bytecode>,
-    /// Debug information
-    debug_info: Option<DebugInfo>,
-    /// Entity documentation (for runtime describe() calls)
-    entity_docs: HashMap<String, String>,
-    /// Debug mode flag
-    debug_mode: bool,
+    trace: bool,
+    limits: Limits,
 }
 
-/// Call frame for function calls
-#[derive(Debug, Clone)]
-struct CallFrame {
-    return_address: usize,
-    function_name: String,
-    saved_variables: Vec<Option<Value>>,
-    variable_base: usize,
-}
-
-impl VM {
-    /// Create a new virtual machine
-    pub fn new() -> Self {
-        VM {
-            stack: Stack::new(),
-            variables: Vec::new(),
-            builtins: Builtins::new(),
-            call_stack: Vec::new(),
+impl Vm {
+    pub fn new(program: Program) -> Self {
+        Vm {
+            program,
+            stack: Vec::new(),
+            locals: Vec::new(),
+            frames: Vec::new(),
             ip: 0,
-            bytecode: None,
-            debug_info: None,
-            entity_docs: HashMap::new(),
-            debug_mode: false,
+            trace: false,
+            limits: Limits::default(),
         }
     }
 
-    pub fn set_debug_mode(&mut self, debug_mode: bool) {
-        self.debug_mode = debug_mode;
+    /// Print every executed instruction and the top of the stack to stderr.
+    pub fn set_trace(&mut self, trace: bool) {
+        self.trace = trace;
     }
 
-    /// Debug method to show stack state
-    pub fn debug_stack_state(&self, instruction: &str) {
-        let stack_preview = if self.stack.len() > 0 {
-            let items: Vec<String> = (0..self.stack.len().min(5))
-                .map(|i| match self.stack.get(self.stack.len() - 1 - i) {
-                    Ok(val) => format!("{}", val),
-                    Err(_) => "?".to_string(),
-                })
-                .collect();
-            format!(
-                "[{}] (top->bottom, {} total)",
-                items.join(", "),
-                self.stack.len()
-            )
-        } else {
-            "[empty]".to_string()
-        };
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
 
-        if self.debug_mode {
-            println!(
-                "DEBUG: {} - Stack: {}, IP: {}",
-                instruction, stack_preview, self.ip
-            );
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// Run `main` with standard input and output.
+    pub fn run_stdio(&mut self) -> ZvarResult<Vec<Value>> {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
+        self.run(Vec::new(), &mut input, &mut output)
+    }
+
+    /// Run `main`. `initial` fills main's first slots (used by the REPL).
+    /// Returns main's slots when it finishes.
+    pub fn run(
+        &mut self,
+        initial: Vec<Value>,
+        input: &mut dyn BufRead,
+        output: &mut dyn Write,
+    ) -> ZvarResult<Vec<Value>> {
+        let main = self.program.main as usize;
+        let main_fn = self
+            .program
+            .functions
+            .get(main)
+            .ok_or_else(|| ZvarError::runtime("program has no main function"))?;
+        let n_locals = main_fn.locals.len();
+        if initial.len() > n_locals {
+            return Err(ZvarError::runtime(
+                "more initial values than main has slots",
+            ));
         }
+        self.stack.clear();
+        self.frames.clear();
+        self.locals = initial;
+        self.locals.resize(n_locals, Value::Int(0));
+        self.frames.push(Frame {
+            func: main,
+            return_ip: 0,
+            base: 0,
+        });
+        self.ip = main_fn.entry as usize;
+        let result = self.execute(input, output);
+        output.flush()?;
+        result
     }
 
-    /// Load bytecode and debug info into the VM
-    pub fn load(&mut self, bytecode: Bytecode, debug_info: Option<DebugInfo>) {
-        // Calculate required variable slots
-        let max_var_slot = bytecode
-            .instructions
-            .iter()
-            .filter_map(|inst| match inst {
-                Instruction::LoadVar(slot) | Instruction::StoreVar(slot) => Some(*slot),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-
-        // Initialize variable storage
-        self.variables = vec![None; (max_var_slot + 1) as usize];
-
-        // Set entry point
-        self.ip = bytecode.entry_point;
-
-        // Load debug info
-        if let Some(debug) = &debug_info {
-            for (entity, doc) in &debug.entity_docs {
-                self.entity_docs.insert(entity.clone(), doc.clone());
-            }
-        }
-
-        self.bytecode = Some(bytecode);
-        self.debug_info = debug_info;
-    }
-
-    /// Execute the loaded bytecode
-    pub fn run(&mut self) -> ZvarResult<()> {
+    fn execute(
+        &mut self,
+        input: &mut dyn BufRead,
+        output: &mut dyn Write,
+    ) -> ZvarResult<Vec<Value>> {
         loop {
-            // Check if we're at the end or past the end
-            let instruction_count = self
-                .bytecode
-                .as_ref()
-                .ok_or_else(|| ZvarError::runtime("No bytecode loaded"))?
-                .instructions
-                .len();
-
-            if self.ip >= instruction_count {
-                break;
+            let Some(instruction) = self.program.code.get(self.ip).cloned() else {
+                return Err(self.fail("execution ran past the end of the code"));
+            };
+            if self.trace {
+                self.print_trace(&instruction);
             }
+            self.ip += 1;
 
-            // Clone the instruction to avoid borrowing issues
-            let instruction = self.bytecode.as_ref().unwrap().instructions[self.ip].clone();
-
-            // DEBUG: Show state before execution
-            if self.debug_mode {
-                println!("DEBUG: Before executing {} at IP {}", instruction, self.ip);
-                self.debug_stack_state("BEFORE");
-            }
-
-            match self.execute_instruction(&instruction)? {
-                ExecutionResult::Continue => {
-                    self.ip += 1;
+            match instruction {
+                Instruction::Push(v) => self.push(v)?,
+                Instruction::Pop => {
+                    self.pop()?;
                 }
-                ExecutionResult::Jump(new_ip) => {
-                    if self.debug_mode {
-                        println!("DEBUG: Jumping from {} to {}", self.ip, new_ip);
-                    }
-                    self.ip = new_ip;
+                Instruction::Load(slot) => {
+                    let index = self.slot_index(slot)?;
+                    let value = self.locals[index].clone();
+                    self.push(value)?;
                 }
-                ExecutionResult::Return => {
-                    if self.debug_mode {
-                        println!("DEBUG: Function return triggered");
-                        self.debug_stack_state("BEFORE RETURN");
+                Instruction::Take(slot) => {
+                    let index = self.slot_index(slot)?;
+                    let value = std::mem::replace(&mut self.locals[index], Value::Int(0));
+                    self.push(value)?;
+                }
+                Instruction::Store(slot) => {
+                    let value = self.pop()?;
+                    let index = self.slot_index(slot)?;
+                    self.locals[index] = value;
+                }
+                Instruction::Add => {
+                    let (a, b) = self.pop2()?;
+                    let r = match (a, b) {
+                        (Value::Int(a), Value::Int(b)) => {
+                            Value::Int(a.checked_add(b).ok_or_else(|| self.overflow())?)
+                        }
+                        (Value::Str(a), Value::Str(b)) => Value::Str(a + &b),
+                        (Value::Array(mut a), Value::Array(b)) => {
+                            Rc::make_mut(&mut a).extend(b.iter().cloned());
+                            Value::Array(a)
+                        }
+                        (a, b) => return Err(self.type_error("+", &a, &b)),
+                    };
+                    self.push(r)?;
+                }
+                Instruction::Sub => self.int_op("-", i64::checked_sub)?,
+                Instruction::Mul => self.int_op("*", i64::checked_mul)?,
+                Instruction::Div => {
+                    if matches!(self.stack.last(), Some(Value::Int(0))) {
+                        return Err(self.fail("division by zero"));
                     }
-                    if let Some(frame) = self.call_stack.pop() {
-                        // Save return value BEFORE restoring variables
-                        let return_value = if !self.stack.is_empty() {
-                            let val = self.stack.pop()?;
-                            if self.debug_mode {
-                                println!("DEBUG: Saved return value: {}", val);
+                    self.int_op("/", i64::checked_div)?
+                }
+                Instruction::Mod => {
+                    if matches!(self.stack.last(), Some(Value::Int(0))) {
+                        return Err(self.fail("remainder by zero"));
+                    }
+                    self.int_op("%", i64::checked_rem)?
+                }
+                Instruction::Neg => match self.pop()? {
+                    Value::Int(n) => {
+                        let r = n.checked_neg().ok_or_else(|| self.overflow())?;
+                        self.push(Value::Int(r))?
+                    }
+                    other => {
+                        return Err(self.fail(format!("cannot negate a {}", other.type_name())))
+                    }
+                },
+                Instruction::Not => match self.pop()? {
+                    Value::Bool(b) => self.push(Value::Bool(!b))?,
+                    other => {
+                        return Err(self.fail(format!("cannot apply ! to a {}", other.type_name())))
+                    }
+                },
+                Instruction::Eq => {
+                    let (a, b) = self.pop2()?;
+                    self.push(Value::Bool(a == b))?
+                }
+                Instruction::Ne => {
+                    let (a, b) = self.pop2()?;
+                    self.push(Value::Bool(a != b))?
+                }
+                Instruction::Lt => self.compare("<", |o| o.is_lt())?,
+                Instruction::Gt => self.compare(">", |o| o.is_gt())?,
+                Instruction::Le => self.compare("<=", |o| o.is_le())?,
+                Instruction::Ge => self.compare(">=", |o| o.is_ge())?,
+                Instruction::MakeArray(n) => {
+                    let items = self.pop_n(n as usize)?;
+                    self.push(Value::array(items))?
+                }
+                Instruction::Index => {
+                    let index = self.pop_int()?;
+                    let container = self.pop()?;
+                    let value = match container {
+                        Value::Array(items) => {
+                            let i = self.check_index(index, items.len())?;
+                            items[i].clone()
+                        }
+                        Value::Str(s) => {
+                            let count = s.chars().count();
+                            let i = self.check_index(index, count)?;
+                            Value::Str(s.chars().nth(i).expect("checked index").to_string())
+                        }
+                        other => {
+                            return Err(
+                                self.fail(format!("cannot index into a {}", other.type_name()))
+                            )
+                        }
+                    };
+                    self.push(value)?
+                }
+                Instruction::SetIndex { slot, depth } => {
+                    let value = self.pop()?;
+                    let raw = self.pop_n(depth as usize)?;
+                    let mut indices = Vec::with_capacity(raw.len());
+                    for v in raw {
+                        match v {
+                            Value::Int(n) => indices.push(n),
+                            other => {
+                                return Err(self.fail(format!(
+                                    "index must be an int, found {}",
+                                    other.type_name()
+                                )))
                             }
-                            Some(val)
-                        } else {
-                            if self.debug_mode {
-                                println!("DEBUG: No return value on stack");
-                            }
-                            None
-                        };
-
-                        // Restore the saved variables
-                        if self.debug_mode {
-                            println!(
-                                "DEBUG: Restoring {} saved variables",
-                                frame.saved_variables.len()
-                            );
                         }
-                        for (i, saved_var) in frame.saved_variables.iter().enumerate() {
-                            if i < self.variables.len() {
-                                self.variables[i] = saved_var.clone();
-                            }
-                        }
-
-                        // Put return value back AFTER restoring variables
-                        if let Some(value) = return_value {
-                            self.stack.push(value.clone())?;
-                            if self.debug_mode {
-                                println!("DEBUG: Restored return value to stack: {}", value);
-                            }
-                        }
-
-                        if self.debug_mode {
-                            println!("DEBUG: Returning to IP {}", frame.return_address);
-                        }
-                        self.ip = frame.return_address;
-                    } else {
-                        // Return from main, halt execution
-                        if self.debug_mode {
-                            println!("DEBUG: Main function return - halting");
-                        }
-                        break;
+                    }
+                    let index = self.slot_index(slot)?;
+                    if let Err(message) = set_path(&mut self.locals[index], &indices, value) {
+                        return Err(self.fail(message));
                     }
                 }
-                ExecutionResult::Halt => {
-                    if self.debug_mode {
-                        println!("DEBUG: HALT instruction - stopping execution");
+                Instruction::Jump(target) => self.ip = target as usize,
+                Instruction::JumpIfFalse(target) => match self.pop()? {
+                    Value::Bool(false) => self.ip = target as usize,
+                    Value::Bool(true) => {}
+                    other => {
+                        return Err(self.fail(format!(
+                            "condition must be a bool, found {}",
+                            other.type_name()
+                        )))
                     }
-                    break;
+                },
+                Instruction::Call(index) => self.call(index as usize)?,
+                Instruction::Return => {
+                    if let Some(locals) = self.return_from(None)? {
+                        return Ok(locals);
+                    }
                 }
-            }
-
-            if self.debug_mode {
-                // DEBUG: Show state after execution
-                self.debug_stack_state("AFTER");
-                println!("DEBUG: ----------------------------------------");
+                Instruction::ReturnValue => {
+                    let value = self.pop()?;
+                    if let Some(locals) = self.return_from(Some(value))? {
+                        return Ok(locals);
+                    }
+                }
+                Instruction::Print => {
+                    let value = self.pop()?;
+                    writeln!(output, "{}", value)?;
+                }
+                Instruction::Read => {
+                    output.flush()?;
+                    let mut line = String::new();
+                    input.read_line(&mut line)?;
+                    if line.ends_with('\n') {
+                        line.pop();
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                    }
+                    self.push(Value::Str(line))?
+                }
+                Instruction::Len => {
+                    let n = match self.pop()? {
+                        Value::Str(s) => s.chars().count(),
+                        Value::Array(items) => items.len(),
+                        other => {
+                            return Err(
+                                self.fail(format!("len of a {} is undefined", other.type_name()))
+                            )
+                        }
+                    };
+                    self.push(Value::Int(n as i64))?
+                }
+                Instruction::ArrayPush => {
+                    let item = self.pop()?;
+                    match self.pop()? {
+                        Value::Array(mut items) => {
+                            Rc::make_mut(&mut items).push(item);
+                            self.push(Value::Array(items))?
+                        }
+                        other => {
+                            return Err(
+                                self.fail(format!("cannot push onto a {}", other.type_name()))
+                            )
+                        }
+                    }
+                }
+                Instruction::ToInt => {
+                    let n = match self.pop()? {
+                        Value::Int(n) => n,
+                        Value::Bool(b) => b as i64,
+                        Value::Str(s) => match s.trim().parse::<i64>() {
+                            Ok(n) => n,
+                            Err(_) => {
+                                return Err(self.fail(format!(
+                                    "cannot convert \"{}\" to int",
+                                    crate::value::escape(&s)
+                                )))
+                            }
+                        },
+                        other => {
+                            return Err(
+                                self.fail(format!("cannot convert a {} to int", other.type_name()))
+                            )
+                        }
+                    };
+                    self.push(Value::Int(n))?
+                }
+                Instruction::ToStr => {
+                    let v = self.pop()?;
+                    self.push(Value::Str(v.to_string()))?
+                }
             }
         }
+    }
 
+    // ---- frames ----
+
+    fn frame(&self) -> Frame {
+        *self
+            .frames
+            .last()
+            .expect("at least one frame while running")
+    }
+
+    fn call(&mut self, index: usize) -> ZvarResult<()> {
+        let Some(f) = self.program.functions.get(index) else {
+            return Err(self.fail(format!("call to unknown function {}", index)));
+        };
+        let (arity, n_locals, entry) = (f.arity as usize, f.locals.len(), f.entry as usize);
+        if self.frames.len() >= self.limits.max_frames {
+            let name = f.name.clone();
+            return Err(self.fail(format!(
+                "call depth limit ({}) exceeded while calling {}; is the recursion unbounded?",
+                self.limits.max_frames, name
+            )));
+        }
+        let args = self.pop_n(arity)?;
+        let base = self.locals.len();
+        self.locals.extend(args);
+        self.locals.resize(base + n_locals, Value::Int(0));
+        self.frames.push(Frame {
+            func: index,
+            return_ip: self.ip,
+            base,
+        });
+        self.ip = entry;
         Ok(())
     }
 
-    /// Execute a single instruction
-    fn execute_instruction(&mut self, instruction: &Instruction) -> ZvarResult<ExecutionResult> {
-        // Add debug information for stack underflow issues
-        match instruction {
-            Instruction::Pop => {
-                if self.stack.is_empty() {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: tried to POP from empty stack at IP {}",
-                        self.ip
-                    )));
-                }
-                self.stack.pop()?;
-                Ok(ExecutionResult::Continue)
-            }
+    /// Pop the current frame. Returns main's locals if main just returned.
+    fn return_from(&mut self, value: Option<Value>) -> ZvarResult<Option<Vec<Value>>> {
+        let frame = self.frames.pop().expect("frame to return from");
+        if self.frames.is_empty() {
+            return Ok(Some(self.locals.split_off(frame.base)));
+        }
+        self.locals.truncate(frame.base);
+        self.ip = frame.return_ip;
+        if let Some(value) = value {
+            self.push(value)?;
+        }
+        Ok(None)
+    }
 
-            Instruction::Push(value) => {
-                self.stack.push(value.clone().into())?;
-                Ok(ExecutionResult::Continue)
-            }
+    fn slot_index(&self, slot: u32) -> ZvarResult<usize> {
+        let frame = self.frame();
+        let n_locals = self.program.functions[frame.func].locals.len();
+        if slot as usize >= n_locals {
+            return Err(self.fail(format!("invalid local slot {}", slot)));
+        }
+        Ok(frame.base + slot as usize)
+    }
 
-            Instruction::Dup => {
-                self.stack.dup()?;
-                Ok(ExecutionResult::Continue)
-            }
+    // ---- stack ----
 
-            Instruction::Add => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: ADD needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.add(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
+    fn push(&mut self, value: Value) -> ZvarResult<()> {
+        if self.stack.len() >= self.limits.max_stack {
+            return Err(self.fail("operand stack overflow"));
+        }
+        self.stack.push(value);
+        Ok(())
+    }
 
-            Instruction::Sub => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: SUB needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.sub(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
+    fn pop(&mut self) -> ZvarResult<Value> {
+        self.stack
+            .pop()
+            .ok_or_else(|| self.fail("operand stack underflow"))
+    }
 
-            Instruction::Mul => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: MUL needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.mul(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
+    fn pop2(&mut self) -> ZvarResult<(Value, Value)> {
+        let b = self.pop()?;
+        let a = self.pop()?;
+        Ok((a, b))
+    }
 
-            Instruction::Div => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: DIV needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.div(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
+    fn pop_n(&mut self, n: usize) -> ZvarResult<Vec<Value>> {
+        if self.stack.len() < n {
+            return Err(self.fail("operand stack underflow"));
+        }
+        let at = self.stack.len() - n;
+        Ok(self.stack.split_off(at))
+    }
 
-            // NEW: Comparison operations
-            Instruction::Equal => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: EQUAL needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.equal(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::NotEqual => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: NOT_EQUAL needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.not_equal(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::Less => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: LESS needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.less(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::Greater => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: GREATER needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.greater(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::LessEqual => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: LESS_EQUAL needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.less_equal(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::GreaterEqual => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: GREATER_EQUAL needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.greater_equal(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            // NEW: Logical operations
-            Instruction::And => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: AND needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.logical_and(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::Or => {
-                if self.stack.len() < 2 {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: OR needs 2 values, only {} available at IP {}",
-                        self.stack.len(),
-                        self.ip
-                    )));
-                }
-                let b = self.stack.pop()?;
-                let a = self.stack.pop()?;
-                let result = a.logical_or(&b)?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::Not => {
-                if self.stack.is_empty() {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: NOT needs 1 value, stack is empty at IP {}",
-                        self.ip
-                    )));
-                }
-                let a = self.stack.pop()?;
-                let result = a.logical_not()?;
-                self.stack.push(result)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::LoadVar(slot) => {
-                if *slot as usize >= self.variables.len() {
-                    return Err(ZvarError::runtime(format!(
-                        "Invalid variable slot: {}",
-                        slot
-                    )));
-                }
-
-                let value = self.variables[*slot as usize].clone().ok_or_else(|| {
-                    ZvarError::runtime(format!("Uninitialized variable v${}", slot))
-                })?;
-
-                self.stack.push(value)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::StoreVar(slot) => {
-                if self.stack.is_empty() {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: STOREVAR needs 1 value, stack is empty at IP {}",
-                        self.ip
-                    )));
-                }
-                if *slot as usize >= self.variables.len() {
-                    return Err(ZvarError::runtime(format!(
-                        "Invalid variable slot: {}",
-                        slot
-                    )));
-                }
-
-                let value = self.stack.pop()?;
-                self.variables[*slot as usize] = Some(value);
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::LoadConst(index) => {
-                let bytecode = self.bytecode.as_ref().unwrap();
-                let value = bytecode.get_constant(*index).ok_or_else(|| {
-                    ZvarError::runtime(format!("Invalid constant index: {}", index))
-                })?;
-
-                self.stack.push(value.clone().into())?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::Call(name, argc) => {
-                if self.builtins.is_builtin(name) {
-                    // Built-in function call
-                    self.builtins.call(name, &mut self.stack)?;
-                    Ok(ExecutionResult::Continue)
-                } else {
-                    // User-defined function call
-                    if let Some(debug) = &self.debug_info {
-                        if let Some(func_start) = debug.get_function_start(name) {
-                            // Save the current values of variables that will be overwritten
-                            let mut saved_vars = Vec::new();
-                            for i in 0..*argc {
-                                if (i as usize) < self.variables.len() {
-                                    saved_vars.push(self.variables[i as usize].clone());
-                                } else {
-                                    saved_vars.push(None);
-                                }
-                            }
-
-                            // Ensure we have enough variable slots
-                            if (*argc as usize) > self.variables.len() {
-                                self.variables.resize(*argc as usize, None);
-                            }
-
-                            // Store function arguments into parameter variables (v$0, v$1, etc.)
-                            let mut args = Vec::new();
-                            for _ in 0..*argc {
-                                args.push(self.stack.pop()?);
-                            }
-                            args.reverse(); // Put them in correct order
-
-                            // Store each argument in slots 0, 1, 2, etc.
-                            for (i, arg) in args.iter().enumerate() {
-                                self.variables[i] = Some(arg.clone());
-                            }
-
-                            // Push call frame with saved variables
-                            // FIX: Set return address to current IP + 1 (the instruction after CALL)
-                            self.call_stack.push(CallFrame {
-                                return_address: self.ip + 1,
-                                function_name: name.clone(),
-                                saved_variables: saved_vars,
-                                variable_base: 0,
-                            });
-
-                            // Jump to function
-                            Ok(ExecutionResult::Jump(func_start))
-                        } else {
-                            Err(ZvarError::runtime(format!("Unknown function: {}", name)))
-                        }
-                    } else {
-                        Err(ZvarError::runtime(
-                            "No debug info available for function calls",
-                        ))
-                    }
-                }
-            }
-
-            Instruction::Return | Instruction::ReturnValue => {
-                // Let the main execution loop handle the return logic
-                Ok(ExecutionResult::Return)
-            }
-
-            Instruction::Jump(address) => Ok(ExecutionResult::Jump(*address)),
-
-            Instruction::JumpIfFalse(address) => {
-                if self.stack.is_empty() {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: JUMP_IF_FALSE needs 1 value, stack is empty at IP {}",
-                        self.ip
-                    )));
-                }
-                let value = self.stack.pop()?;
-                if !value.is_truthy() {
-                    Ok(ExecutionResult::Jump(*address))
-                } else {
-                    Ok(ExecutionResult::Continue)
-                }
-            }
-
-            Instruction::Print => {
-                if self.stack.is_empty() {
-                    return Err(ZvarError::runtime(format!(
-                        "Stack underflow: PRINT needs 1 value, stack is empty at IP {}",
-                        self.ip
-                    )));
-                }
-                self.builtins.call("print", &mut self.stack)?;
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::Describe(entity, description) => {
-                // Store documentation for runtime access
-                self.entity_docs.insert(entity.clone(), description.clone());
-                if self.debug_mode {
-                    println!("Debug: {} - {}", entity, description);
-                }
-                Ok(ExecutionResult::Continue)
-            }
-
-            Instruction::Halt => Ok(ExecutionResult::Halt),
-
-            Instruction::Nop => Ok(ExecutionResult::Continue),
+    fn pop_int(&mut self) -> ZvarResult<i64> {
+        match self.pop()? {
+            Value::Int(n) => Ok(n),
+            other => Err(self.fail(format!("expected an int, found {}", other.type_name()))),
         }
     }
 
-    /// Get current stack state (for debugging)
-    pub fn debug_stack(&self) {
-        self.stack.debug_print();
-    }
-
-    /// Get variable state (for debugging)
-    pub fn debug_variables(&self) {
-        println!("Variables:");
-        for (i, var) in self.variables.iter().enumerate() {
-            match var {
-                Some(value) => println!("  v${}: {}", i, value),
-                None => println!("  v${}: <uninitialized>", i),
+    fn int_op(&mut self, symbol: &str, op: fn(i64, i64) -> Option<i64>) -> ZvarResult<()> {
+        let (a, b) = self.pop2()?;
+        match (&a, &b) {
+            (Value::Int(x), Value::Int(y)) => {
+                let r = op(*x, *y).ok_or_else(|| self.overflow())?;
+                self.push(Value::Int(r))
             }
+            _ => Err(self.type_error(symbol, &a, &b)),
         }
     }
 
-    /// Get entity documentation
-    pub fn get_entity_doc(&self, entity: &str) -> Option<&String> {
-        self.entity_docs.get(entity)
+    fn compare(&mut self, symbol: &str, test: fn(std::cmp::Ordering) -> bool) -> ZvarResult<()> {
+        let (a, b) = self.pop2()?;
+        let ordering = match (&a, &b) {
+            (Value::Int(x), Value::Int(y)) => x.cmp(y),
+            (Value::Str(x), Value::Str(y)) => x.cmp(y),
+            _ => return Err(self.type_error(symbol, &a, &b)),
+        };
+        self.push(Value::Bool(test(ordering)))
     }
 
-    /// Reset the VM state
-    pub fn reset(&mut self) {
-        self.stack.clear();
-        self.variables.clear();
-        self.call_stack.clear();
-        self.ip = 0;
-        self.entity_docs.clear();
+    fn check_index(&self, index: i64, len: usize) -> ZvarResult<usize> {
+        if index < 0 || index as u64 >= len as u64 {
+            return Err(self.fail(format!(
+                "index {} is out of bounds for length {}",
+                index, len
+            )));
+        }
+        Ok(index as usize)
+    }
+
+    // ---- errors and tracing ----
+
+    /// Runtime error located at the instruction that just executed.
+    fn fail(&self, message: impl Into<String>) -> ZvarError {
+        let ip = self.ip.saturating_sub(1);
+        let function = self
+            .frames
+            .last()
+            .and_then(|f| self.program.functions.get(f.func))
+            .map(|f| f.name.clone());
+        let span = self
+            .program
+            .spans
+            .get(ip)
+            .copied()
+            .filter(|s| !s.is_unknown());
+        ZvarError::Runtime {
+            message: message.into(),
+            function,
+            span,
+        }
+    }
+
+    fn overflow(&self) -> ZvarError {
+        self.fail("integer overflow")
+    }
+
+    fn type_error(&self, op: &str, a: &Value, b: &Value) -> ZvarError {
+        self.fail(format!(
+            "operator '{}' cannot be applied to {} and {}",
+            op,
+            a.type_name(),
+            b.type_name()
+        ))
+    }
+
+    fn print_trace(&self, instruction: &Instruction) {
+        let name = self
+            .frames
+            .last()
+            .and_then(|f| self.program.functions.get(f.func))
+            .map_or("?", |f| f.name.as_str());
+        let top: Vec<String> = self.stack.iter().rev().take(4).map(Value::repr).collect();
+        eprintln!(
+            "[{:>5} {:04}] {:<24} stack(top first): [{}]",
+            name,
+            self.ip,
+            instruction.to_string(),
+            top.join(", ")
+        );
     }
 }
 
-/// Result of executing an instruction
-#[derive(Debug, PartialEq)]
-enum ExecutionResult {
-    Continue,    // Continue to next instruction
-    Jump(usize), // Jump to specific instruction
-    Return,      // Return from function
-    Halt,        // Stop execution
-}
-
-impl Default for VM {
-    fn default() -> Self {
-        Self::new()
+/// Assign `value` to `target[i1][i2]...`.
+fn set_path(target: &mut Value, indices: &[i64], value: Value) -> Result<(), String> {
+    let Some((&first, rest)) = indices.split_first() else {
+        *target = value;
+        return Ok(());
+    };
+    match target {
+        Value::Array(items) => {
+            let len = items.len();
+            if first < 0 || first as u64 >= len as u64 {
+                return Err(format!(
+                    "index {} is out of bounds for length {}",
+                    first, len
+                ));
+            }
+            set_path(&mut Rc::make_mut(items)[first as usize], rest, value)
+        }
+        other => Err(format!("cannot index into a {}", other.type_name())),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::instruction::{Bytecode, Instruction, Value as InstValue};
+    use crate::codegen::FunctionCode;
+    use crate::span::Span;
 
-    #[test]
-    fn test_basic_arithmetic() {
-        let mut vm = VM::new();
-        let mut bytecode = Bytecode::new();
+    fn run_source(source: &str, input: &str) -> Result<String, String> {
+        let program = crate::compile(source).map_err(|e| e.to_string())?;
+        let mut vm = Vm::new(program);
+        let mut out = Vec::new();
+        vm.run(Vec::new(), &mut input.as_bytes(), &mut out)
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8(out).unwrap())
+    }
 
-        // Program: 5 + 3
-        bytecode.emit(Instruction::Push(InstValue::Int(5)));
-        bytecode.emit(Instruction::Push(InstValue::Int(3)));
-        bytecode.emit(Instruction::Add);
-        bytecode.emit(Instruction::Halt);
+    fn output(source: &str) -> String {
+        run_source(source, "").expect("runs")
+    }
 
-        vm.load(bytecode, None);
-        vm.run().unwrap();
-
-        // Result should be on stack
-        assert_eq!(vm.stack.pop().unwrap(), Value::Int(8));
+    fn runtime_error(source: &str) -> String {
+        run_source(source, "").expect_err("fails")
     }
 
     #[test]
-    fn test_variable_operations() {
-        let mut vm = VM::new();
-        let mut bytecode = Bytecode::new();
-
-        // Program: v$0 = 42; load v$0
-        bytecode.emit(Instruction::Push(InstValue::Int(42)));
-        bytecode.emit(Instruction::StoreVar(0));
-        bytecode.emit(Instruction::LoadVar(0));
-        bytecode.emit(Instruction::Halt);
-
-        vm.load(bytecode, None);
-        vm.run().unwrap();
-
-        // v$0 should contain 42
-        assert_eq!(vm.stack.pop().unwrap(), Value::Int(42));
+    fn calls_bind_arguments_to_parameter_slots() {
+        // KI-002: the second function's parameter is not in slot 0 of a
+        // global table; it must still receive the argument.
+        let src = "fn f$0(v$0 int) -> int { ret v$0; }\n\
+                   fn f$1(v$1 int) -> int { ret v$1 * 10; }\n\
+                   main { print(f$1(7)); }";
+        assert_eq!(output(src), "70\n");
     }
 
     #[test]
-    fn test_print_builtin() {
-        let mut vm = VM::new();
-        let mut bytecode = Bytecode::new();
-
-        // Program: print(42)
-        bytecode.emit(Instruction::Push(InstValue::Int(42)));
-        bytecode.emit(Instruction::Print);
-        bytecode.emit(Instruction::Halt);
-
-        vm.load(bytecode, None);
-        let result = vm.run();
-
-        assert!(result.is_ok());
-        assert!(vm.stack.is_empty()); // Print consumes the value
+    fn recursion_keeps_each_frame_separate() {
+        // KI-003: locals of the caller survive recursive calls.
+        let src = "fn f$0(v$0 int) -> int {\n\
+                     int v$1 = v$0 * 2;\n\
+                     if (v$0 > 0) { int v$2 = f$0(v$0 - 1); }\n\
+                     ret v$1;\n\
+                   }\n\
+                   main { print(f$0(3)); int v$0 = 5; int v$1 = f$0(1); print(v$0); }";
+        assert_eq!(output(src), "6\n5\n");
+        let fib = "fn f$0(v$1 int) -> int { if (v$1 <= 1) { ret v$1; } ret f$0(v$1 - 1) + f$0(v$1 - 2); }\n\
+                   main { print(f$0(15)); }";
+        assert_eq!(output(fib), "610\n");
     }
 
     #[test]
-    fn test_stack_underflow_error() {
-        let mut vm = VM::new();
-        let mut bytecode = Bytecode::new();
-
-        // Program: try to pop from empty stack
-        bytecode.emit(Instruction::Pop);
-
-        vm.load(bytecode, None);
-        let result = vm.run();
-
-        assert!(matches!(result, Err(ZvarError::StackUnderflow)));
+    fn void_calls_leave_the_caller_stack_alone() {
+        // KI-016
+        let src = "fn f$0() { ret; } fn f$1() -> int { f$0(); ret 2; }\n\
+                   main { int v$0 = 5; print(v$0 + f$1()); }";
+        assert_eq!(output(src), "7\n");
     }
 
     #[test]
-    fn test_division_by_zero() {
-        let mut vm = VM::new();
-        let mut bytecode = Bytecode::new();
+    fn short_circuits_logical_operators() {
+        // KI-014: the right side would divide by zero.
+        let src = "main { int v$0 = 0; print(v$0 != 0 && 10 / v$0 > 1); print(v$0 == 0 || 10 / v$0 > 1); }";
+        assert_eq!(output(src), "false\ntrue\n");
+    }
 
-        // Program: 10 / 0
-        bytecode.emit(Instruction::Push(InstValue::Int(10)));
-        bytecode.emit(Instruction::Push(InstValue::Int(0)));
-        bytecode.emit(Instruction::Div);
+    #[test]
+    fn runs_loops_with_break_and_continue() {
+        let src = "main { int v$0 = 0; int v$1 = 0;\n\
+                   while (true) { v$0 += 1; if (v$0 > 10) { break; } if (v$0 % 2 == 0) { continue; } v$1 += v$0; }\n\
+                   print(v$1); }";
+        assert_eq!(output(src), "25\n");
+    }
 
-        vm.load(bytecode, None);
-        let result = vm.run();
+    #[test]
+    fn evaluates_arithmetic_and_strings() {
+        assert_eq!(
+            output("main { print(-7 / 2); print(-7 % 3); print(2 + 3 * 4); }"),
+            "-3\n-1\n14\n"
+        );
+        assert_eq!(output("main { str v$0 = \"ab\"; v$0 += \"c\"; print(v$0 + str(1)); print(len(\"café\")); print(\"héllo\"[1]); }"), "abc1\n4\né\n");
+        assert_eq!(
+            output("main { print(\"a\" < \"b\"); print(int(\" 42 \") + 1); print(int(true)); }"),
+            "true\n43\n1\n"
+        );
+    }
 
-        assert!(matches!(result, Err(ZvarError::DivisionByZero { .. })));
+    #[test]
+    fn works_with_arrays() {
+        let src = "main {\n\
+                   int[][] v$0 = [[1, 2], [3]];\n\
+                   v$0[0][1] = 20;\n\
+                   v$0[1] = push(v$0[1], 4);\n\
+                   v$0[1][0] += 10;\n\
+                   print(v$0);\n\
+                   print(len(v$0[1]));\n\
+                   print([1] + [2, 3]);\n\
+                   int[] v$1 = v$0[0];\n\
+                   v$1[0] = 99;\n\
+                   print(v$0[0][0]);\n\
+                   print([\"a\"] == [\"a\"]);\n\
+                   }";
+        assert_eq!(output(src), "[[1, 20], [13, 4]]\n2\n[1, 2, 3]\n1\ntrue\n");
+    }
+
+    #[test]
+    fn reads_input_lines() {
+        let src = "main { str v$0 = read(); str v$1 = read(); str v$2 = read(); print(v$1 + v$0); print(len(v$2)); }";
+        assert_eq!(run_source(src, "a\r\nb\n").unwrap(), "ba\n0\n");
+    }
+
+    #[test]
+    fn reports_runtime_errors_with_location() {
+        assert_eq!(
+            runtime_error("main {\n  int v$0 = 0;\n  print(1 / v$0);\n}"),
+            "runtime error in main at 3:9: division by zero"
+        );
+        assert!(runtime_error("main { print(5 % 0); }").contains("remainder by zero"));
+        assert!(
+            runtime_error("main { print(9223372036854775807 + 1); }").contains("integer overflow")
+        );
+        assert!(runtime_error("main { int[] v$0 = [1]; print(v$0[3]); }")
+            .contains("index 3 is out of bounds for length 1"));
+        assert!(runtime_error("main { int[] v$0 = []; v$0[-1] = 2; }")
+            .contains("index -1 is out of bounds for length 0"));
+        assert!(
+            runtime_error("main { print(int(\"x1\")); }").contains("cannot convert \"x1\" to int")
+        );
+        assert!(
+            runtime_error("fn f$2() -> int { ret f$2(); } main { print(f$2()); }")
+                .contains("call depth limit (10000) exceeded while calling f$2")
+        );
+    }
+
+    #[test]
+    fn returns_main_locals_and_accepts_initial_values() {
+        let program = crate::compile("main { int v$0 = 41; v$0 += 1; }").unwrap();
+        let mut vm = Vm::new(program);
+        let locals = vm.run(vec![], &mut "".as_bytes(), &mut Vec::new()).unwrap();
+        assert_eq!(locals, vec![Value::Int(42)]);
+    }
+
+    #[test]
+    fn malformed_programs_fail_cleanly() {
+        let program = Program {
+            code: vec![Instruction::Add, Instruction::Load(9), Instruction::Return],
+            spans: vec![Span::default(); 3],
+            functions: vec![FunctionCode {
+                name: "main".into(),
+                entry: 0,
+                arity: 0,
+                locals: vec![],
+            }],
+            main: 0,
+        };
+        let mut vm = Vm::new(program);
+        let err = vm
+            .run(vec![], &mut "".as_bytes(), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "runtime error in main: operand stack underflow"
+        );
+    }
+
+    #[test]
+    fn limits_are_configurable_and_trace_does_not_change_output() {
+        let program = crate::compile("main { print([1, 2, 3]); }").unwrap();
+        let mut vm = Vm::new(program);
+        vm.set_limits(Limits {
+            max_stack: 2,
+            max_frames: 10,
+        });
+        let err = vm
+            .run(vec![], &mut "".as_bytes(), &mut Vec::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("operand stack overflow"));
+
+        let program = crate::compile("main { print(1); }").unwrap();
+        let mut vm = Vm::new(program);
+        vm.set_trace(true);
+        let mut out = Vec::new();
+        vm.run(vec![], &mut "".as_bytes(), &mut out).unwrap();
+        assert_eq!(out, b"1\n");
     }
 }

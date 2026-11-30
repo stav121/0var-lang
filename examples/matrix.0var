@@ -1,0 +1,48 @@
+/// Multiplies two square matrices of the same size.
+fn f$0(v$0 int[][], v$1 int[][]) -> int[][] {
+    /// Number of rows and columns
+    int v$2 = len(v$0);
+    /// Product, built row by row
+    int[][] v$3 = [];
+    int v$4 = 0;
+    while (v$4 < v$2) {
+        int[] v$5 = [];
+        int v$6 = 0;
+        while (v$6 < v$2) {
+            int v$7 = 0;
+            int v$8 = 0;
+            while (v$8 < v$2) {
+                v$7 += v$0[v$4][v$8] * v$1[v$8][v$6];
+                v$8 += 1;
+            }
+            v$5 = push(v$5, v$7);
+            v$6 += 1;
+        }
+        v$3 = push(v$3, v$5);
+        v$4 += 1;
+    }
+    ret v$3;
+}
+
+/// Prints a matrix one row per line.
+fn f$1(v$0 int[][]) {
+    int v$1 = 0;
+    while (v$1 < len(v$0)) {
+        print(v$0[v$1]);
+        v$1 += 1;
+    }
+}
+
+/// Multiplies two 3x3 matrices and checks the identity.
+main {
+    /// Left operand
+    int[][] v$0 = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+    /// Right operand
+    int[][] v$1 = [[9, 8, 7], [6, 5, 4], [3, 2, 1]];
+    /// Identity matrix
+    int[][] v$2 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+
+    print("A * B:");
+    f$1(f$0(v$0, v$1));
+    print("A * I equals A: " + str(f$0(v$0, v$2) == v$0));
+}

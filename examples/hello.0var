@@ -1,0 +1,14 @@
+/// Prints a few greetings built from strings and numbers.
+main {
+    print("Hello, world!");
+
+    /// Who to greet
+    str v$0 = "0var";
+    print("Hello, " + v$0 + "!");
+
+    /// Year of the redesign
+    int v$1 = 2026;
+    // + never mixes types, so numbers go through str() first
+    print("Redesigned in " + str(v$1));
+    print("str() works on any value: " + str(true) + " " + str([1, 2]));
+}

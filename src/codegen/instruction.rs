@@ -1,256 +1,240 @@
-//! Bytecode instruction set for the zvar virtual machine
+//! Bytecode instructions and the compiled program.
 
+use crate::{span::Span, value::Value};
 use std::fmt;
 
-/// Bytecode instructions for the zvar VM
-#[derive(Debug, Clone, PartialEq)]
+/// One VM instruction. Stack effects are written `before -> after`, top of
+/// stack on the right.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instruction {
-    // Stack operations
-    Push(Value), // Push value onto stack
-    Pop,         // Pop value from stack
-    Dup,         // Duplicate top of stack
-
-    // Arithmetic operations
-    Add, // Pop two values, push sum
-    Sub, // Pop two values, push difference (second - first)
-    Mul, // Pop two values, push product
-    Div, // Pop two values, push quotient (second / first)
-
-    // Comparison operations
-    Equal,        // Pop two values, push equality result
-    NotEqual,     // Pop two values, push inequality result
-    Less,         // Pop two values, push less-than result
-    Greater,      // Pop two values, push greater-than result
-    LessEqual,    // Pop two values, push less-equal result
-    GreaterEqual, // Pop two values, push greater-equal result
-
-    // Logical operations
-    And, // Pop two values, push logical AND result
-    Or,  // Pop two values, push logical OR result
-    Not, // Pop one value, push logical NOT result
-
-    // Variable operations
-    LoadVar(u32),   // Load variable v$N onto stack
-    StoreVar(u32),  // Store top of stack into variable v$N
-    LoadConst(u32), // Load constant c$N onto stack
-
-    // Function operations
-    Call(String, u32), // Call function with N arguments
-    Return,            // Return from function
-    ReturnValue,       // Return with value from stack
-
-    // Control flow
-    Jump(usize),        // Unconditional jump to instruction
-    JumpIfFalse(usize), // Jump if top of stack is false/zero
-
-    // Built-in functions
-    Print,                    // Print top of stack
-    Describe(String, String), // Describe entity with documentation
-
-    // Utility
-    Halt, // Stop execution
-    Nop,  // No operation
-}
-
-/// Runtime values that can be stored on the stack
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    Int(i64),
-    Str(String),
-    Bool(bool),
-}
-
-impl Value {
-    /// Get integer value, panic if not an integer
-    pub fn as_int(&self) -> i64 {
-        match self {
-            Value::Int(n) => *n,
-            Value::Str(_) => panic!("Expected integer, found string"),
-            Value::Bool(_) => panic!("Expected integer, found boolean"),
-        }
-    }
-
-    /// Get string value, panic if not a string
-    pub fn as_str(&self) -> &str {
-        match self {
-            Value::Str(s) => s,
-            Value::Int(_) => panic!("Expected string, found integer"),
-            Value::Bool(_) => panic!("Expected string, found boolean"),
-        }
-    }
-
-    /// Get boolean value, panic if not a boolean
-    pub fn as_bool(&self) -> bool {
-        match self {
-            Value::Bool(b) => *b,
-            Value::Int(_) => panic!("Expected boolean, found integer"),
-            Value::Str(_) => panic!("Expected boolean, found string"),
-        }
-    }
-
-    /// Check if value is truthy (non-zero for integers, non-empty for strings, actual value for booleans)
-    pub fn is_truthy(&self) -> bool {
-        match self {
-            Value::Int(n) => *n != 0,
-            Value::Str(s) => !s.is_empty(),
-            Value::Bool(b) => *b,
-        }
-    }
-
-    /// Get the type name of this value
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Value::Int(_) => "int",
-            Value::Str(_) => "str",
-            Value::Bool(_) => "bool",
-        }
-    }
-}
-
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Value::Int(n) => write!(f, "{}", n),
-            Value::Str(s) => write!(f, "{}", s),
-            Value::Bool(b) => write!(f, "{}", b),
-        }
-    }
-}
-
-impl From<i64> for Value {
-    fn from(n: i64) -> Self {
-        Value::Int(n)
-    }
-}
-
-impl From<String> for Value {
-    fn from(s: String) -> Self {
-        Value::Str(s)
-    }
-}
-
-impl From<&str> for Value {
-    fn from(s: &str) -> Self {
-        Value::Str(s.to_string())
-    }
-}
-
-impl From<bool> for Value {
-    fn from(b: bool) -> Self {
-        Value::Bool(b)
-    }
+    /// `-> v`
+    Push(Value),
+    /// `v ->`
+    Pop,
+    /// `-> local[slot]`
+    Load(u32),
+    /// `v ->`, stores into `local[slot]`
+    Store(u32),
+    /// `-> local[slot]`, moving the value out and leaving a placeholder.
+    /// Emitted for `v = push(v, x)` and `v op= e` when `e` does not read `v`,
+    /// so growing a string or array in a loop does not copy it every time.
+    Take(u32),
+    /// `a b -> a+b` (int addition, string or array concatenation)
+    Add,
+    /// `a b -> a-b`
+    Sub,
+    /// `a b -> a*b`
+    Mul,
+    /// `a b -> a/b` (truncates toward zero)
+    Div,
+    /// `a b -> a%b` (sign follows `a`)
+    Mod,
+    /// `a -> -a`
+    Neg,
+    /// `a -> !a`
+    Not,
+    /// `a b -> a==b`
+    Eq,
+    /// `a b -> a!=b`
+    Ne,
+    /// `a b -> a<b`
+    Lt,
+    /// `a b -> a>b`
+    Gt,
+    /// `a b -> a<=b`
+    Le,
+    /// `a b -> a>=b`
+    Ge,
+    /// `x1 .. xn -> [x1, .., xn]`
+    MakeArray(u32),
+    /// `container index -> element`
+    Index,
+    /// `i1 .. i_depth value ->`, sets `local[slot][i1]..[i_depth] = value`
+    SetIndex { slot: u32, depth: u32 },
+    /// Continue at the given instruction.
+    Jump(u32),
+    /// `cond ->`, jumps if `cond` is false.
+    JumpIfFalse(u32),
+    /// `arg1 .. argn -> result?`, calls the function with this index.
+    Call(u32),
+    /// Return without a value.
+    Return,
+    /// `v ->` in the callee, `-> v` in the caller.
+    ReturnValue,
+    /// `v ->`, writes `v` and a newline.
+    Print,
+    /// `-> line`, reads one line from input.
+    Read,
+    /// `v -> length`
+    Len,
+    /// `array x -> array'`
+    ArrayPush,
+    /// `v -> int`
+    ToInt,
+    /// `v -> str`
+    ToStr,
 }
 
 impl fmt::Display for Instruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Instruction::*;
         match self {
-            Instruction::Push(value) => write!(f, "PUSH {}", value),
-            Instruction::Pop => write!(f, "POP"),
-            Instruction::Dup => write!(f, "DUP"),
-            Instruction::Add => write!(f, "ADD"),
-            Instruction::Sub => write!(f, "SUB"),
-            Instruction::Mul => write!(f, "MUL"),
-            Instruction::Div => write!(f, "DIV"),
-            Instruction::Equal => write!(f, "EQUAL"),
-            Instruction::NotEqual => write!(f, "NOT_EQUAL"),
-            Instruction::Less => write!(f, "LESS"),
-            Instruction::Greater => write!(f, "GREATER"),
-            Instruction::LessEqual => write!(f, "LESS_EQUAL"),
-            Instruction::GreaterEqual => write!(f, "GREATER_EQUAL"),
-            Instruction::And => write!(f, "AND"),
-            Instruction::Or => write!(f, "OR"),
-            Instruction::Not => write!(f, "NOT"),
-            Instruction::LoadVar(n) => write!(f, "LOADVAR v${}", n),
-            Instruction::StoreVar(n) => write!(f, "STOREVAR v${}", n),
-            Instruction::LoadConst(n) => write!(f, "LOADCONST c${}", n),
-            Instruction::Call(name, argc) => write!(f, "CALL {} {}", name, argc),
-            Instruction::Return => write!(f, "RETURN"),
-            Instruction::ReturnValue => write!(f, "RETURN_VALUE"),
-            Instruction::Jump(addr) => write!(f, "JUMP {}", addr),
-            Instruction::JumpIfFalse(addr) => write!(f, "JUMP_IF_FALSE {}", addr),
-            Instruction::Print => write!(f, "PRINT"),
-            Instruction::Describe(entity, desc) => write!(f, "DESCRIBE {} \"{}\"", entity, desc),
-            Instruction::Halt => write!(f, "HALT"),
-            Instruction::Nop => write!(f, "NOP"),
+            Push(v) => write!(f, "PUSH {}", v.repr()),
+            Pop => write!(f, "POP"),
+            Load(s) => write!(f, "LOAD {}", s),
+            Store(s) => write!(f, "STORE {}", s),
+            Take(s) => write!(f, "TAKE {}", s),
+            Add => write!(f, "ADD"),
+            Sub => write!(f, "SUB"),
+            Mul => write!(f, "MUL"),
+            Div => write!(f, "DIV"),
+            Mod => write!(f, "MOD"),
+            Neg => write!(f, "NEG"),
+            Not => write!(f, "NOT"),
+            Eq => write!(f, "EQ"),
+            Ne => write!(f, "NE"),
+            Lt => write!(f, "LT"),
+            Gt => write!(f, "GT"),
+            Le => write!(f, "LE"),
+            Ge => write!(f, "GE"),
+            MakeArray(n) => write!(f, "MAKE_ARRAY {}", n),
+            Index => write!(f, "INDEX"),
+            SetIndex { slot, depth } => write!(f, "SET_INDEX {} {}", slot, depth),
+            Jump(t) => write!(f, "JUMP {}", t),
+            JumpIfFalse(t) => write!(f, "JUMP_IF_FALSE {}", t),
+            Call(i) => write!(f, "CALL {}", i),
+            Return => write!(f, "RETURN"),
+            ReturnValue => write!(f, "RETURN_VALUE"),
+            Print => write!(f, "PRINT"),
+            Read => write!(f, "READ"),
+            Len => write!(f, "LEN"),
+            ArrayPush => write!(f, "ARRAY_PUSH"),
+            ToInt => write!(f, "TO_INT"),
+            ToStr => write!(f, "TO_STR"),
         }
     }
 }
 
-/// Bytecode program containing instructions and metadata
-#[derive(Debug, Clone)]
-pub struct Bytecode {
-    pub instructions: Vec<Instruction>,
-    pub constants: Vec<Value>,
-    pub entry_point: usize, // Instruction index where execution starts
+/// Code and metadata for one function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCode {
+    /// `f$N` or `main`.
+    pub name: String,
+    /// Index of the first instruction.
+    pub entry: u32,
+    /// Number of parameters; they occupy slots `0..arity`.
+    pub arity: u32,
+    /// Name of each local slot (`v$3`, `c$0`, or `tmp0` for compiler
+    /// temporaries). The length is the number of slots.
+    pub locals: Vec<String>,
 }
 
-impl Bytecode {
-    pub fn new() -> Self {
-        Bytecode {
-            instructions: Vec::new(),
-            constants: Vec::new(),
-            entry_point: 0,
+/// A compiled program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub code: Vec<Instruction>,
+    /// Source position of each instruction (same length as `code`).
+    pub spans: Vec<Span>,
+    pub functions: Vec<FunctionCode>,
+    /// Index of `main` in `functions`.
+    pub main: u32,
+}
+
+impl Program {
+    /// Check internal consistency. The VM relies on this for programs loaded
+    /// from files, so a corrupt file produces an error instead of a crash.
+    pub fn validate(&self) -> Result<(), String> {
+        let code_len = self.code.len() as u32;
+        if self.spans.len() != self.code.len() {
+            return Err("span table length does not match code length".into());
         }
+        if self.main as usize >= self.functions.len() {
+            return Err(format!("main index {} is out of range", self.main));
+        }
+        for f in &self.functions {
+            if f.entry >= code_len {
+                return Err(format!("function {} starts outside the code", f.name));
+            }
+            if f.arity as usize > f.locals.len() {
+                return Err(format!(
+                    "function {} has more parameters than slots",
+                    f.name
+                ));
+            }
+        }
+        for (i, instr) in self.code.iter().enumerate() {
+            match instr {
+                Instruction::Jump(t) | Instruction::JumpIfFalse(t) if *t > code_len => {
+                    return Err(format!("instruction {} jumps outside the code", i));
+                }
+                Instruction::Call(f) if *f as usize >= self.functions.len() => {
+                    return Err(format!("instruction {} calls unknown function {}", i, f));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
-    /// Add an instruction and return its index
-    pub fn emit(&mut self, instruction: Instruction) -> usize {
-        let index = self.instructions.len();
-        self.instructions.push(instruction);
-        index
+    /// Function that contains instruction `ip` (the one with the greatest
+    /// entry not after `ip`).
+    pub fn function_at(&self, ip: usize) -> Option<&FunctionCode> {
+        self.functions
+            .iter()
+            .filter(|f| f.entry as usize <= ip)
+            .max_by_key(|f| f.entry)
     }
 
-    /// Add a constant value and return its index
-    pub fn add_constant(&mut self, value: Value) -> u32 {
-        let index = self.constants.len() as u32;
-        self.constants.push(value);
-        index
-    }
-
-    /// Set the entry point
-    pub fn set_entry_point(&mut self, index: usize) {
-        self.entry_point = index;
-    }
-
-    /// Get instruction at index
-    pub fn get_instruction(&self, index: usize) -> Option<&Instruction> {
-        self.instructions.get(index)
-    }
-
-    /// Get constant at index
-    pub fn get_constant(&self, index: u32) -> Option<&Value> {
-        self.constants.get(index as usize)
-    }
-
-    /// Total number of instructions
-    pub fn len(&self) -> usize {
-        self.instructions.len()
-    }
-
-    /// Check if bytecode is empty
-    pub fn is_empty(&self) -> bool {
-        self.instructions.is_empty()
-    }
-
-    /// Disassemble bytecode for debugging
+    /// Human-readable listing, one function at a time, with local names next
+    /// to slot operands.
     pub fn disassemble(&self) -> String {
-        let mut output = String::new();
-        output.push_str(&format!("=== Bytecode Disassembly ===\n"));
-        output.push_str(&format!("Entry point: {}\n", self.entry_point));
-        output.push_str(&format!("Constants: {:?}\n\n", self.constants));
-
-        for (i, instruction) in self.instructions.iter().enumerate() {
-            let marker = if i == self.entry_point { ">" } else { " " };
-            output.push_str(&format!("{} {:04} {}\n", marker, i, instruction));
+        let mut out = String::new();
+        let mut order: Vec<usize> = (0..self.functions.len()).collect();
+        order.sort_by_key(|&i| self.functions[i].entry);
+        for (pos, &index) in order.iter().enumerate() {
+            let f = &self.functions[index];
+            let end = order
+                .get(pos + 1)
+                .map_or(self.code.len(), |&next| self.functions[next].entry as usize);
+            out.push_str(&format!(
+                "== {} (index {}, {} param{}, {} slot{}) ==\n",
+                f.name,
+                index,
+                f.arity,
+                if f.arity == 1 { "" } else { "s" },
+                f.locals.len(),
+                if f.locals.len() == 1 { "" } else { "s" },
+            ));
+            for ip in f.entry as usize..end {
+                let instr = &self.code[ip];
+                let comment = match instr {
+                    Instruction::Load(s)
+                    | Instruction::Store(s)
+                    | Instruction::Take(s)
+                    | Instruction::SetIndex { slot: s, .. } => {
+                        f.locals.get(*s as usize).cloned().unwrap_or_default()
+                    }
+                    Instruction::Call(i) => self
+                        .functions
+                        .get(*i as usize)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let line = self.spans.get(ip).map_or(0, |s| s.line);
+                let text = instr.to_string();
+                if comment.is_empty() {
+                    out.push_str(&format!("{:04}  {:<24} ; line {}\n", ip, text, line));
+                } else {
+                    out.push_str(&format!(
+                        "{:04}  {:<24} ; {}, line {}\n",
+                        ip, text, comment, line
+                    ));
+                }
+            }
+            out.push('\n');
         }
-
-        output
-    }
-}
-
-impl Default for Bytecode {
-    fn default() -> Self {
-        Self::new()
+        out
     }
 }
 
@@ -258,108 +242,55 @@ impl Default for Bytecode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_instruction_display() {
-        let inst = Instruction::Push(Value::Int(42));
-        assert_eq!(inst.to_string(), "PUSH 42");
-
-        let inst = Instruction::Push(Value::Bool(true));
-        assert_eq!(inst.to_string(), "PUSH true");
-
-        let inst = Instruction::LoadVar(5);
-        assert_eq!(inst.to_string(), "LOADVAR v$5");
-
-        let inst = Instruction::Call("f$0".to_string(), 2);
-        assert_eq!(inst.to_string(), "CALL f$0 2");
-
-        let inst = Instruction::Equal;
-        assert_eq!(inst.to_string(), "EQUAL");
-
-        let inst = Instruction::And;
-        assert_eq!(inst.to_string(), "AND");
-
-        let inst = Instruction::JumpIfFalse(42);
-        assert_eq!(inst.to_string(), "JUMP_IF_FALSE 42");
+    fn tiny() -> Program {
+        Program {
+            code: vec![
+                Instruction::Push(Value::Int(1)),
+                Instruction::Store(0),
+                Instruction::Return,
+            ],
+            spans: vec![Span::new(0, 1, 1, 1); 3],
+            functions: vec![FunctionCode {
+                name: "main".into(),
+                entry: 0,
+                arity: 0,
+                locals: vec!["v$7".into()],
+            }],
+            main: 0,
+        }
     }
 
     #[test]
-    fn test_value_operations() {
-        let val = Value::Int(42);
-        assert_eq!(val.as_int(), 42);
-        assert!(val.is_truthy());
-        assert_eq!(val.type_name(), "int");
-
-        let zero = Value::Int(0);
-        assert!(!zero.is_truthy());
-
-        let bool_val = Value::Bool(true);
-        assert!(bool_val.as_bool());
-        assert!(bool_val.is_truthy());
-        assert_eq!(bool_val.type_name(), "bool");
-
-        let false_val = Value::Bool(false);
-        assert!(!false_val.as_bool());
-        assert!(!false_val.is_truthy());
-
-        let str_val = Value::Str("hello".to_string());
-        assert_eq!(str_val.as_str(), "hello");
-        assert!(str_val.is_truthy());
-        assert_eq!(str_val.type_name(), "str");
-
-        let empty_str = Value::Str("".to_string());
-        assert!(!empty_str.is_truthy());
+    fn disassembly_shows_entity_names_for_slots() {
+        let text = tiny().disassemble();
+        assert!(text.contains("== main (index 0, 0 params, 1 slot) =="));
+        assert!(text.contains("STORE 0"));
+        assert!(text.contains("; v$7, line 1"));
     }
 
     #[test]
-    fn test_value_conversions() {
-        let int_val: Value = 42.into();
-        assert_eq!(int_val, Value::Int(42));
-
-        let bool_val: Value = true.into();
-        assert_eq!(bool_val, Value::Bool(true));
-
-        let str_val: Value = "hello".into();
-        assert_eq!(str_val, Value::Str("hello".to_string()));
-
-        let string_val: Value = "world".to_string().into();
-        assert_eq!(string_val, Value::Str("world".to_string()));
+    fn validation_rejects_bad_targets() {
+        assert!(tiny().validate().is_ok());
+        let mut bad = tiny();
+        bad.code[2] = Instruction::Jump(99);
+        assert!(bad.validate().is_err());
+        let mut bad = tiny();
+        bad.code[2] = Instruction::Call(5);
+        assert!(bad.validate().is_err());
+        let mut bad = tiny();
+        bad.main = 3;
+        assert!(bad.validate().is_err());
     }
 
     #[test]
-    fn test_bytecode_operations() {
-        let mut bytecode = Bytecode::new();
-
-        // Add some instructions
-        let idx1 = bytecode.emit(Instruction::Push(Value::Int(42)));
-        let idx2 = bytecode.emit(Instruction::Push(Value::Bool(true)));
-        let idx3 = bytecode.emit(Instruction::And);
-
-        assert_eq!(idx1, 0);
-        assert_eq!(idx2, 1);
-        assert_eq!(idx3, 2);
-        assert_eq!(bytecode.len(), 3);
-
-        // Add constants
-        let const_idx = bytecode.add_constant(Value::Str("test".to_string()));
-        assert_eq!(const_idx, 0);
+    fn displays_instructions() {
         assert_eq!(
-            bytecode.get_constant(0),
-            Some(&Value::Str("test".to_string()))
+            Instruction::Push(Value::Str("a".into())).to_string(),
+            "PUSH \"a\""
         );
-    }
-
-    #[test]
-    fn test_disassembly() {
-        let mut bytecode = Bytecode::new();
-        bytecode.emit(Instruction::Push(Value::Bool(true)));
-        bytecode.emit(Instruction::Push(Value::Bool(false)));
-        bytecode.emit(Instruction::Or);
-        bytecode.set_entry_point(0);
-
-        let disasm = bytecode.disassemble();
-        assert!(disasm.contains("PUSH true"));
-        assert!(disasm.contains("PUSH false"));
-        assert!(disasm.contains("OR"));
-        assert!(disasm.contains("Entry point: 0"));
+        assert_eq!(
+            Instruction::SetIndex { slot: 2, depth: 1 }.to_string(),
+            "SET_INDEX 2 1"
+        );
     }
 }

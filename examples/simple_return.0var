@@ -1,3 +1,4 @@
+/// Returns its argument unchanged
 fn f$0(v$0 int) -> int {
     ret v$0;
 }

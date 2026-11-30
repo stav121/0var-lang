@@ -1,0 +1,16 @@
+/// Asks for a name and an age and answers with a greeting.
+main {
+    print("What is your name?");
+    /// Name as typed
+    str v$0 = read();
+    print("How old are you?");
+    /// Age in whole years
+    int v$1 = int(read());
+
+    print("Hello, " + v$0 + "! Next year you will be " + str(v$1 + 1) + ".");
+    if (v$1 >= 18) {
+        print("You are an adult.");
+    } else {
+        print("You will be an adult in " + str(18 - v$1) + " years.");
+    }
+}

@@ -2,114 +2,92 @@ name: CI
 
 on:
   push:
-    branches: [ main, dev ]
+    branches: [main, dev]
   pull_request:
-    branches: [ main ]
+    branches: [main]
   release:
-    types: [ published ]
+    types: [published]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test Suite
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macOS-latest]
-        rust: [stable]
-
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ matrix.rust }}
-          profile: minimal
-          override: true
           components: rustfmt, clippy
-
-      - name: Cache Cargo registry
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
+      - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-
-      - name: Run clippy
+      - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Build project
-        run: cargo build --verbose
-
-      - name: Run tests
-        run: cargo test --verbose
-
-      - name: Run tests with release mode
-        run: cargo test --release --verbose
-
-  build-release:
-    name: Build Release Binaries
+  test:
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --verbose
+      - name: Test
+        run: cargo test --verbose
+      - name: Test (release)
+        run: cargo test --release
+      - name: Examples are formatted and compile
+        shell: bash
+        run: |
+          cargo run --quiet -- fmt --check examples/*.0var examples/*.zvar examples/*/*.0var examples/*/*.zvar
+          cargo run --quiet -- check examples/*.0var examples/*.zvar examples/*/*.0var examples/*/*.zvar
+
+  release:
+    name: Release binary (${{ matrix.target }})
     if: github.event_name == 'release'
+    needs: [lint, test]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            name: 0var-lang-linux-x86_64
+            asset: zvar-linux-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            name: 0var-lang-windows-x86_64.exe
-          - os: macOS-latest
+            asset: zvar-windows-x86_64.exe
+          - os: macos-latest
             target: x86_64-apple-darwin
-            name: 0var-lang-macos-x86_64
-          - os: macOS-latest
+            asset: zvar-macos-x86_64
+          - os: macos-latest
             target: aarch64-apple-darwin
-            name: 0var-lang-macos-arm64
-
+            asset: zvar-macos-arm64
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
-          target: ${{ matrix.target }}
-          profile: minimal
-          override: true
-
-      - name: Build release binary
+          targets: ${{ matrix.target }}
+      - name: Build
         run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Prepare binary (Unix)
+      - name: Prepare asset (Unix)
         if: runner.os != 'Windows'
         run: |
-          cp target/${{ matrix.target }}/release/0var-lang ${{ matrix.name }}
-          strip ${{ matrix.name }}
-
-      - name: Prepare binary (Windows)
+          cp target/${{ matrix.target }}/release/zvar ${{ matrix.asset }}
+          strip ${{ matrix.asset }} || true
+      - name: Prepare asset (Windows)
         if: runner.os == 'Windows'
-        run: |
-          copy target\${{ matrix.target }}\release\0var-lang.exe ${{ matrix.name }}
-
-      - name: Upload release asset
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: cp target/${{ matrix.target }}/release/zvar.exe ${{ matrix.asset }}
+      - name: Upload to the release
+        uses: softprops/action-gh-release@v2
         with:
-          upload_url: ${{ github.event.release.upload_url }}
-          asset_path: ./${{ matrix.name }}
-          asset_name: ${{ matrix.name }}
-          asset_content_type: application/octet-stream
+          files: ${{ matrix.asset }}

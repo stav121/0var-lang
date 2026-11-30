@@ -3,19 +3,16 @@ name = "zvar-lang"
 version = "0.1.0"
 edition = "2021"
 authors = ["Stavros Grigoriou <unix121@protonmail.com>"]
-description = "A bytecode programming language that eliminates naming"
+description = "Compiler, VM and tools for 0var, a programming language without names"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/stav121/zvar-lang"
+repository = "https://github.com/stav121/0var-lang"
 readme = "README.md"
-keywords = ["programming-language", "bytecode", "interpreter", "compiler"]
-categories = ["development-tools"]
+keywords = ["programming-language", "bytecode", "interpreter", "compiler", "repl"]
+categories = ["development-tools", "compilers"]
 
 [dependencies]
 clap = { version = "4.0", features = ["derive"] }
 thiserror = "1.0"
-
-[dev-dependencies]
-assert_matches = "1.5"
 
 [[bin]]
 name = "zvar"

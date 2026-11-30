@@ -1,0 +1,11 @@
+len("hello") = 5
+len("héllo") = 5
+second character of héllo: é
+first and last of hello: ho
+reversed: olleh
+reversed: olléh
+hello == "hello": true
+hello != héllo: true
+apple < banana: true
+Zebra < apple: true
+hello < héllo: true

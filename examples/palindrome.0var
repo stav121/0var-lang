@@ -1,0 +1,27 @@
+/// Returns true if the text reads the same forwards and backwards.
+fn f$0(v$0 str) -> bool {
+    /// Index from the left
+    int v$1 = 0;
+    /// Index from the right
+    int v$2 = len(v$0) - 1;
+    while (v$1 < v$2) {
+        if (v$0[v$1] != v$0[v$2]) {
+            ret false;
+        }
+        v$1 += 1;
+        v$2 -= 1;
+    }
+    ret true;
+}
+
+/// Checks a list of words, including the empty string and a non-ASCII word.
+main {
+    /// Words to check
+    str[] v$0 = ["racecar", "level", "hello", "", "a", "abba", "abca", "été"];
+    /// Index of the current word
+    int v$1 = 0;
+    while (v$1 < len(v$0)) {
+        print("\"" + v$0[v$1] + "\": " + str(f$0(v$0[v$1])));
+        v$1 += 1;
+    }
+}

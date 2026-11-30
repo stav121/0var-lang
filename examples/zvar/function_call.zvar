@@ -1,12 +1,17 @@
-/// Main program demonstrating basic arithmetic
+/// Adds two numbers and returns the sum
+fn f$0(v$0 int, v$1 int) -> int {
+    ret v$0 + v$1;
+}
+
+/// Main program demonstrating a function call
 main {
     /// First number
     int v$0 = 1;
     /// Second number
     int v$1 = 2;
 
-    // Add them together
-    v$0 = v$0 + v$1;
+    // Add them together with a function call
+    v$0 = f$0(v$0, v$1);
 
     // Print the result (should be 3)
     print(v$0);
